@@ -91,6 +91,28 @@ struct Fluctuating <: Regime
     theta::Any
 end
 
+struct Landscape <: Regime
+    generations::Int
+    fitness::Any
+    log::Bool
+end
+
+"""
+    landscape(generations, fitness; log = false)
+
+Selection on an arbitrary adaptive landscape: `fitness(z)` takes the vector of
+an individual's trait values and returns its fitness, which must not be
+negative (with `log = true`, it returns the log fitness instead). If
+`fitness` has a method `fitness(z, t)`, that one is called with the
+generation `t`, for landscapes that change in time. The optimum `theta` of
+the other regimes is not used and carries over unchanged. Under
+`viability_selection()` the fitness is a survival probability, so keep it at
+or below 1.
+
+    landscape(1000, z -> exp(-sum(abs2, z .- [5, 3]) / 8))
+"""
+landscape(generations::Integer, fitness; log::Bool = false) = Landscape(generations, fitness, log)
+
 """
     drift(generations)
     stabilizing(generations; omega, theta = nothing)
@@ -115,6 +137,42 @@ function fluctuating(generations::Integer; every::Integer, step, omega, structur
         throw(ArgumentError("structure must be :correlated, :independent or a vector of trait blocks"))
     Fluctuating(generations, every, step, omega, structure, bounds, theta)
 end
+
+# Log fitness functions of the regimes. Individuals whose development failed
+# (NaN phenotype) have log fitness -Inf.
+struct GaussianFitness
+    theta::Vector{Float64}         # shared with the generation loop, which moves it
+    omega_inv::Matrix{Float64}
+end
+(f::GaussianFitness)(z) = any(isnan, z) ? -Inf : log_fitness(z, f.theta, f.omega_inv)
+
+struct LandscapeFitness{F}
+    fitness::F
+    log::Bool
+    timed::Bool
+    generation::Base.RefValue{Int}
+end
+function (f::LandscapeFitness)(z)
+    any(isnan, z) && return -Inf
+    w = f.timed ? f.fitness(z, f.generation[]) : f.fitness(z)
+    f.log && return isnan(w) ? -Inf : Float64(w)
+    w >= 0 || throw(ArgumentError("fitness must not be negative (got $w); use log = true for log fitness"))
+    log(w)
+end
+
+has_theta(r::Regime) = !(r isa Drift || r isa Landscape)
+
+function regime_fitness(r::Regime, theta, p)
+    r isa Drift && return nothing
+    r isa Landscape &&
+        return LandscapeFitness(r.fitness, r.log, applicable(r.fitness, zeros(p), 0), Ref(0))
+    omega = omega_matrix(r.omega, p)
+    size(omega) == (p, p) && issymmetric(omega) || throw(ArgumentError("omega must be a symmetric $p x $p matrix"))
+    GaussianFitness(theta, inv(omega))
+end
+
+set_generation!(f, t) = nothing
+set_generation!(f::LandscapeFitness, t) = (f.generation[] = t; nothing)
 
 omega_matrix(omega, p) = omega isa Number ? omega * Matrix{Float64}(I, p, p) : Matrix{Float64}(omega)
 
@@ -157,9 +215,13 @@ mutable struct Records
     P::Vector{Matrix{Float64}}
     G_genic::Vector{Matrix{Float64}}
     mean_fitness::Vector{Float64}
+    failed::Vector{Int}            # individuals whose development failed
+    mean_u::Vector{Vector{Float64}}  # developmental architectures: locus values
+    cov_u::Vector{Matrix{Float64}}
 end
 Records() = Records(Int[], Vector{Float64}[], Vector{Float64}[], Vector{Float64}[],
-                    Matrix{Float64}[], Matrix{Float64}[], Matrix{Float64}[], Float64[])
+                    Matrix{Float64}[], Matrix{Float64}[], Matrix{Float64}[], Float64[], Int[],
+                    Vector{Float64}[], Matrix{Float64}[])
 
 mutable struct Population
     model::Model
@@ -201,11 +263,22 @@ end
 function record!(rec::Records, gen, theta, X, Z, arch, genomes, w)
     push!(rec.generation, gen)
     push!(rec.theta, copy(theta))
+    # individuals whose development failed are left out of the statistics
+    ok = findall(i -> !isnan(X[1, i]) && !isnan(Z[1, i]), axes(X, 2))
+    push!(rec.failed, size(X, 2) - length(ok))
+    if length(ok) < size(X, 2)
+        X, Z, genomes = X[:, ok], Z[:, ok], genomes[:, :, ok]
+    end
+    if arch isa Developmental
+        U = dropdims(genomes[:, 1:2:end, :] .+ genomes[:, 2:2:end, :]; dims = 1)
+        push!(rec.mean_u, vec(mean(U, dims = 2)))
+        push!(rec.cov_u, cov(U'))
+    end
     push!(rec.mean_x, vec(mean(X, dims = 2)))
     push!(rec.mean_z, vec(mean(Z, dims = 2)))
     push!(rec.G, cov(X'))
     push!(rec.P, cov(Z'))
-    g = genic_covariance(arch, genomes)
+    g = isempty(ok) ? nothing : genic_covariance(arch, genomes)
     g === nothing || push!(rec.G_genic, g)
     push!(rec.mean_fitness, w)
 end
@@ -259,11 +332,12 @@ end
 # ---- One generation of each life cycle ------------------------------------------------------
 
 function phenotype!(X, Z, i, arch, g, env_sd)
-    X[:, i] = genotypic_value(arch, g)
-    Z[:, i] = X[:, i] .+ env_sd .* randn(size(X, 1))
+    x = genotypic_value(arch, g)
+    X[:, i] = x
+    Z[:, i] = phenotype(arch, g, x) .+ env_sd .* randn(size(X, 1))
 end
 
-function generation!(::WrightFisher, pop, buffer, w, selective, theta, omega_inv, shift)
+function generation!(::WrightFisher, pop, buffer, w, selective, logfit, shift)
     m = pop.model
     n = pop.n
     for i in 1:n
@@ -283,7 +357,7 @@ function generation!(::WrightFisher, pop, buffer, w, selective, theta, omega_inv
     buffer
 end
 
-function generation!(::Moran, pop, buffer, w, selective, theta, omega_inv, shift)
+function generation!(::Moran, pop, buffer, w, selective, logfit, shift)
     m = pop.model
     n = pop.n
     f = Fenwick(copy(w))
@@ -295,14 +369,15 @@ function generation!(::Moran, pop, buffer, w, selective, theta, omega_inv, shift
         mutate!(m.mutation, kid)
         pop.genomes[:, :, dead] = kid
         phenotype!(pop.x, pop.z, dead, m.architecture, kid, m.env_sd)
-        w_new = selective ? exp(log_fitness(view(pop.z, :, dead), theta, omega_inv) - shift) : 1.0
+        w_new = selective ? exp(logfit(view(pop.z, :, dead)) - shift) :
+                isnan(pop.z[1, dead]) ? 0.0 : 1.0
         add!(f, dead, w_new - w[dead])
         w[dead] = w_new
     end
     buffer
 end
 
-function generation!(lc::ViabilitySelection, pop, buffer, w, selective, theta, omega_inv, shift)
+function generation!(lc::ViabilitySelection, pop, buffer, w, selective, logfit, shift)
     m = pop.model
     n = pop.n
     females = n ÷ 2
@@ -319,7 +394,7 @@ function generation!(lc::ViabilitySelection, pop, buffer, w, selective, theta, o
             offspring!(m.recombination, view(pop.genomes, :, :, male), view(pop.genomes, :, :, f), g)
             mutate!(m.mutation, g)
             phenotype!(zx, zz, k, m.architecture, g, m.env_sd)
-            wz = selective ? exp(log_fitness(view(zz, :, k), theta, omega_inv)) : 1.0
+            wz = selective ? exp(logfit(view(zz, :, k))) : isnan(zz[1, k]) ? 0.0 : 1.0
             rand() < wz && push!(survivors, k)
         end
     end
@@ -366,6 +441,11 @@ function evolve(model::Model, regimes; n::Integer, record_every::Integer = 1, se
         x[:, i] = genotypic_value(arch, view(genomes, :, :, i))
     end
     z = x .+ model.env_sd .* randn(p, n)
+    if arch isa Developmental && arch.environment !== nothing
+        for i in 1:n
+            z[:, i] .+= phenotype(arch, view(genomes, :, :, i), x[:, i]) .- x[:, i]
+        end
+    end
     pop = Population(model, n, genomes, x, z, 0, zeros(p), record_every, Records(), Any[])
     run_regimes!(pop, regimes, true)
 end
@@ -382,24 +462,24 @@ function run_regimes!(pop::Population, regimes, record_start::Bool)
     p = ntraits(m)
     arch = m.architecture
     theta = copy(pop.theta)
-    first_theta = (regimes[1] isa Drift || regimes[1].theta === nothing) ? theta : collect(float.(regimes[1].theta))
+    mean_w(logfit) = mean(exp(logfit(view(pop.z, :, i))) for i in 1:pop.n)
     if record_start
         r1 = regimes[1]
-        w0 = r1 isa Drift ? NaN :
-             mean(exp(log_fitness(view(pop.z, :, i), first_theta, inv(omega_matrix(r1.omega, p)))) for i in 1:pop.n)
-        record!(pop.records, pop.generation, first_theta, pop.x, pop.z, arch, pop.genomes, w0)
+        first_theta = (!has_theta(r1) || r1.theta === nothing) ? theta : collect(float.(r1.theta))
+        f0 = regime_fitness(r1, first_theta, p)
+        set_generation!(f0, pop.generation)
+        record!(pop.records, pop.generation, first_theta, pop.x, pop.z, arch, pop.genomes,
+                f0 === nothing ? NaN : mean_w(f0))
     end
     buffer = similar(pop.genomes)
     w = ones(pop.n)
     for r in regimes
         selective = !(r isa Drift)
-        if !(r isa Drift) && r.theta !== nothing
+        if has_theta(r) && r.theta !== nothing
             length(r.theta) == p || throw(ArgumentError("theta must have length $p"))
             theta = collect(float.(r.theta))
         end
-        omega = r isa Drift ? Matrix{Float64}(I, p, p) : omega_matrix(r.omega, p)
-        size(omega) == (p, p) && issymmetric(omega) || throw(ArgumentError("omega must be a symmetric $p x $p matrix"))
-        omega_inv = inv(omega)
+        logfit = regime_fitness(r, theta, p)
         delta = r isa Directional ? r.delta_theta : zeros(p)
         length(delta) == p || throw(ArgumentError("delta_theta must have length $p"))
         if r isa Fluctuating
@@ -414,19 +494,25 @@ function run_regimes!(pop::Population, regimes, record_start::Bool)
             if r isa Fluctuating && g > 0 && g % r.every == 0
                 fluctuate!(theta, step, block, lower, upper)
             end
+            set_generation!(logfit, pop.generation)
             shift = 0.0
             if selective
-                logw = [log_fitness(view(pop.z, :, i), theta, omega_inv) for i in 1:pop.n]
+                logw = [logfit(view(pop.z, :, i)) for i in 1:pop.n]
                 shift = maximum(logw)
+                shift == -Inf && error("no individual can reproduce at generation $(pop.generation): " *
+                                       "all developments failed or all fitness values are zero")
                 w = exp.(logw .- shift)
             else
-                w = ones(pop.n)
+                # individuals whose development failed do not reproduce under drift either
+                w = [isnan(pop.z[1, i]) ? 0.0 : 1.0 for i in 1:pop.n]
+                sum(w) > 0 || error("no individual developed at generation $(pop.generation)")
             end
-            buffer = generation!(m.life_cycle, pop, buffer, w, selective, theta, omega_inv, shift)
+            buffer = generation!(m.life_cycle, pop, buffer, w, selective, logfit, shift)
             pop.generation += 1
             if pop.generation % pop.record_every == 0
-                wbar = selective ? mean(exp(log_fitness(view(pop.z, :, i), theta, omega_inv)) for i in 1:pop.n) : NaN
-                record!(pop.records, pop.generation, theta, pop.x, pop.z, arch, pop.genomes, wbar)
+                set_generation!(logfit, pop.generation)
+                record!(pop.records, pop.generation, theta, pop.x, pop.z, arch, pop.genomes,
+                        selective ? mean_w(logfit) : NaN)
             end
         end
         push!(pop.regimes, r)

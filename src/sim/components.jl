@@ -47,12 +47,32 @@ struct ContributionMatrix <: Architecture
     init_contributions::Matrix{Float64}
 end
 
+"""
+Developmental: each allele is one number, the value of a locus is the sum of
+its two alleles, and the genotypic value is `develop(u)` for the vector `u` of
+locus values, where `develop` is any function. See `developmental`.
+"""
+struct Developmental{F, E} <: Architecture
+    loci::Int
+    traits::Int
+    develop::F
+    start::Vector{Float64}
+    lower::Vector{Float64}
+    upper::Vector{Float64}
+    environment::E                 # nothing, or () -> e
+    reference::Any                 # the environment that defines the genotypic value
+    lethal::Tuple                  # exception types that mean "development failed"
+    memoize::Int
+    cache::Dict{Vector{Float64}, Vector{Float64}}
+end
+
 nloci(a::Architecture) = a.loci
 nloci(a::ContributionMatrix) = a.genes + a.traits * a.genes
 ntraits(a::Architecture) = a.traits
 state_rows(a::Architecture) = a.traits
 state_rows(a::BinaryB) = a.traits + 1
 state_rows(::ContributionMatrix) = 1
+state_rows(::Developmental) = 1
 
 """
     additive(loci, traits)
@@ -93,6 +113,96 @@ function contribution_matrix(traits::Integer, genes::Integer = traits;
     size(init_contributions) == (traits, genes) ||
         throw(ArgumentError("init_contributions must be $traits x $genes"))
     ContributionMatrix(traits, genes, collect(float.(init_weights)), Matrix{Float64}(init_contributions))
+end
+
+per_locus(v::Real, loci, what) = fill(Float64(v), loci)
+per_locus(v::AbstractVector, loci, what) = length(v) == loci ? collect(Float64, v) :
+    throw(ArgumentError("`$what` must be a number or have one value per locus ($loci)"))
+
+"""
+    developmental(develop, start; traits = nothing, lower = -Inf, upper = Inf,
+                  environment = nothing, reference = nothing, lethal = (), memoize = 0)
+
+An architecture where development is any function. Each locus holds one
+number (the sum of its two alleles), and `develop(u)` turns the vector `u` of
+locus values into the genotypic value: a number or a vector of traits.
+`develop` can be a phenotype landscape, the steady state of a gene regulatory
+network, an integrated developmental process, or anything else that Julia can
+compute. A tuple of functions, one per trait, is also accepted.
+
+`start` gives the locus values of the starting population (`init_sd` in
+`evomod_model` adds normal variation to each allele), so it also sets the
+number of loci. Locus values are kept within `[lower, upper]` (numbers, or one
+value per locus). Use `mutation(rate, sd)` with this architecture: `sd` is the
+standard deviation of a mutation's effect on an allele, a number or one value
+per locus.
+
+Failed development. An individual whose `develop` returns a non-finite value,
+or throws an exception of one of the types in `lethal`, has `NaN` genotypic
+values and does not reproduce. Records skip such individuals, and
+`development_failures(pop)` counts them. Other exceptions are errors.
+
+Environment. With `environment = () -> e`, each individual gets its own draw
+and its phenotype is `develop(u, e)` (plus the model's `env_sd` noise, if
+any). Its genotypic value is then `develop(u, reference)`, the phenotype in
+the reference environment, so give `reference` too. This covers
+non-heritable developmental factors, developmental noise and plasticity.
+
+`traits` is found by developing `start`; give it when that fails.
+`memoize = k` keeps up to `k` developed genotypes, which pays off when
+development is slow and genotypes repeat (few loci, low mutation rates).
+`develop` must then be deterministic.
+
+    using EvoMod.Sim
+    arch = developmental(u -> u[1] * u[2], [0.5, 3.0])
+    model = evomod_model(arch, mutation(0.01, 0.05))
+    pop = evolve(model, landscape(2000, z -> exp(-(z[1] - 4)^2 / 2)); n = 500, record_every = 10)
+    locus_means(pop)
+"""
+function developmental(develop, start::AbstractVector{<:Real}; traits = nothing, lower = -Inf,
+                       upper = Inf, environment = nothing, reference = nothing, lethal = (),
+                       memoize::Integer = 0)
+    f = develop isa Tuple ? (u, e...) -> [φ(u, e...) for φ in develop] : develop
+    loci = length(start)
+    loci >= 1 || throw(ArgumentError("start must have at least one locus"))
+    lo, hi = per_locus(lower, loci, "lower"), per_locus(upper, loci, "upper")
+    all(lo .< hi) || throw(ArgumentError("lower must be below upper"))
+    s = collect(Float64, start)
+    all(lo .<= s .<= hi) || throw(ArgumentError("start must be within [lower, upper]"))
+    environment === nothing || reference !== nothing || throw(ArgumentError(
+        "give `reference`, the environment that defines the genotypic value, with `environment`"))
+    environment === nothing && reference !== nothing &&
+        throw(ArgumentError("`reference` needs `environment`"))
+    memoize >= 0 || throw(ArgumentError("memoize must be non-negative"))
+    leth = lethal isa Tuple ? lethal : (lethal,)
+    if traits === nothing
+        z = try
+            reference === nothing ? f(s) : f(s, reference)
+        catch err
+            any(T -> err isa T, leth) || rethrow()
+            throw(ArgumentError("development failed at `start`; give `traits`"))
+        end
+        traits = length(z)
+    end
+    Developmental(loci, Int(traits), f, s, lo, hi, environment, reference, leth, Int(memoize),
+                  Dict{Vector{Float64}, Vector{Float64}}())
+end
+
+"Locus values (the sum of the two alleles of each locus) of a `developmental` genome."
+locus_values(::Developmental, g::AbstractMatrix) = [g[1, 2l - 1] + g[1, 2l] for l in 1:(size(g, 2) ÷ 2)]
+
+# Develop the locus values u in environment e (nothing: no environment argument).
+function develop_values(a::Developmental, u::Vector{Float64}, e)
+    z = try
+        e === nothing ? a.develop(u) : a.develop(u, e)
+    catch err
+        any(T -> err isa T, a.lethal) || rethrow()
+        return fill(NaN, a.traits)
+    end
+    zv = z isa Number ? [Float64(z)] : collect(Float64, z)
+    length(zv) == a.traits ||
+        throw(DimensionMismatch("develop returned $(length(zv)) traits, expected $(a.traits)"))
+    all(isfinite, zv) ? zv : fill(NaN, a.traits)
 end
 
 "Epistasis tensor with entries Normal(mean, sd), symmetrised in its last two indices."
@@ -160,6 +270,26 @@ end
 
 genotypic_value(a::BinaryB, g::AbstractMatrix) = g[2:end, :] * g[1, :]
 
+function genotypic_value(a::Developmental, g::AbstractMatrix)
+    u = locus_values(a, g)
+    a.memoize == 0 && return develop_values(a, u, a.reference)
+    x = get(a.cache, u, nothing)
+    if x === nothing
+        length(a.cache) >= a.memoize && empty!(a.cache)
+        x = a.cache[u] = develop_values(a, u, a.reference)
+    end
+    copy(x)
+end
+
+"""
+Phenotype before the model's `env_sd` noise, for a genome with genotypic
+value `x`: `x` itself, or a new development in the individual's own
+environment for a `developmental` architecture with `environment`.
+"""
+phenotype(::Architecture, g::AbstractMatrix, x) = x
+phenotype(a::Developmental, g::AbstractMatrix, x) =
+    a.environment === nothing ? x : develop_values(a, locus_values(a, g), a.environment())
+
 function contributions(a::ContributionMatrix, g::AbstractMatrix)
     k, p = a.genes, a.traits
     w = [g[1, 2j - 1] + g[1, 2j] for j in 1:k]
@@ -218,6 +348,16 @@ function local_effects(a::ContributionMatrix, g::AbstractMatrix)
     L
 end
 
+# the reference genotype of a locus is its starting value
+function local_effects(a::Developmental, g::AbstractMatrix)
+    x = genotypic_value(a, g)
+    reduce(hcat, [begin
+        h = copy(g)
+        h[1, 2l - 1] = h[1, 2l] = a.start[l] / 2
+        x .- genotypic_value(a, h)
+    end for l in 1:a.loci])
+end
+
 "Effect vector of each allele when genotypic values are sums of them; `nothing` otherwise."
 allele_effects(::Architecture, g) = nothing
 allele_effects(::Additive, g::AbstractMatrix) = g
@@ -242,6 +382,14 @@ function init_genomes(a::BinaryB, n::Integer, init_sd::Real)
             g[1, :, i] = init_sd .* sqrt.(hits) .* randn(m)
         end
         g[2:end, :, i] = rand(a.traits, m) .< a.init_b
+    end
+    g
+end
+
+function init_genomes(a::Developmental, n::Integer, init_sd::Real)
+    g = zeros(1, 2 * a.loci, n)
+    for i in 1:n, l in 1:a.loci, c in 1:2
+        g[1, 2l - 2 + c, i] = clamp(a.start[l] / 2 + init_sd * randn(), a.lower[l] / 2, a.upper[l] / 2)
     end
     g
 end
@@ -282,6 +430,20 @@ struct ContributionMutation <: Mutation
     persistence::Float64
 end
 
+"""
+Mutation of a `developmental` genome: each allele mutates with probability
+`rate`; its new value is `center + persistence * (e - center) + Normal(0, sd)`,
+kept within the bounds, where `center` is the allele's starting value.
+"""
+struct ScalarMutation <: Mutation
+    rate::Float64
+    sd::Vector{Float64}            # per locus
+    center::Vector{Float64}        # per locus: starting allelic value
+    lower::Vector{Float64}         # per locus, allelic
+    upper::Vector{Float64}
+    persistence::Float64
+end
+
 check_persistence(p) = 0 <= p <= 1 || throw(ArgumentError("persistence must be between 0 and 1"))
 check_rate(r) = 0 <= r <= 1 || throw(ArgumentError("mutation rates must be probabilities"))
 
@@ -293,7 +455,9 @@ check_rate(r) = 0 <= r <= 1 || throw(ArgumentError("mutation rates must be proba
 
 Mutation models, as in evomod2. `cov` is a covariance matrix or a number `s`
 (the standard deviation per trait). `persistence = 1` is a random walk, `0`
-the house of cards model.
+the house of cards model. For a `developmental` architecture, `cov` is the
+standard deviation of the effect on an allele (a number, or one per locus),
+and the house of cards model draws new alleles around the starting value.
 """
 mutation(rate, cov; persistence = 1.0) = (check_rate(rate); check_persistence(persistence);
     (rate = float(rate), cov = cov, persistence = float(persistence), type = :gaussian))
@@ -324,6 +488,16 @@ function make_mutation(a::Architecture, spec)
     GaussianMutation(spec.rate, cov, Matrix(cholesky(Symmetric(cov)).L), spec.persistence)
 end
 
+function make_mutation(a::Developmental, spec)
+    (spec isa NamedTuple && spec.type == :gaussian) ||
+        throw(ArgumentError("the developmental architecture needs mutation() or hoc_mutation()"))
+    spec.cov isa AbstractMatrix && throw(ArgumentError(
+        "for the developmental architecture, give mutation() a standard deviation (a number or one per locus)"))
+    sd = per_locus(spec.cov, a.loci, "sd")
+    all(>=(0), sd) || throw(ArgumentError("mutational standard deviations must be non-negative"))
+    ScalarMutation(spec.rate, sd, a.start ./ 2, a.lower ./ 2, a.upper ./ 2, spec.persistence)
+end
+
 make_mutation(a::BinaryB, spec::BinaryBMutation) = spec
 make_mutation(a::BinaryB, spec) = throw(ArgumentError("the binary_b architecture needs binary_b_mutation()"))
 
@@ -346,6 +520,20 @@ mutate_allele!(m::GaussianMutation, g, a) =
     (g[:, a] .= m.persistence .* view(g, :, a) .+ m.chol * randn(size(g, 1)))
 mutate_one!(m::GaussianMutation, g::AbstractMatrix) = mutate_allele!(m, g, rand(1:size(g, 2)))
 expected_mutations(m::GaussianMutation, g::AbstractMatrix) = m.rate * size(g, 2)
+
+function mutate_allele!(m::ScalarMutation, g, a)
+    l = (a + 1) ÷ 2
+    g[1, a] = clamp(m.center[l] + m.persistence * (g[1, a] - m.center[l]) + m.sd[l] * randn(),
+                    m.lower[l], m.upper[l])
+end
+function mutate!(m::ScalarMutation, g::AbstractMatrix)
+    na = size(g, 2)
+    for _ in 1:randbinom(na, m.rate)
+        mutate_allele!(m, g, rand(1:na))
+    end
+end
+mutate_one!(m::ScalarMutation, g::AbstractMatrix) = mutate_allele!(m, g, rand(1:size(g, 2)))
+expected_mutations(m::ScalarMutation, g::AbstractMatrix) = m.rate * size(g, 2)
 
 function flip_b!(m::BinaryBMutation, g, pos)
     p = size(g, 1) - 1

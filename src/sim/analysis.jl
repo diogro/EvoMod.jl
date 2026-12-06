@@ -51,6 +51,43 @@ end
 "P matrices by recorded generation (a `Dict`)."
 p_matrices(pop::Population) = Dict(zip(pop.records.generation, pop.records.P))
 
+"""
+    locus_values(pop)
+
+Locus values (loci x individuals) of the current population of a
+`developmental` model: the vector `u` that each individual's development
+starts from, the sum of the two alleles at each locus.
+"""
+function locus_values(pop::Population)
+    arch = pop.model.architecture
+    arch isa Developmental || throw(ArgumentError("locus_values() is for developmental architectures"))
+    reduce(hcat, [locus_values(arch, view(pop.genomes, :, :, i)) for i in 1:pop.n])
+end
+
+"""
+    locus_means(pop)
+    locus_covariances(pop)
+
+For a `developmental` model: the mean locus values at every recorded
+generation, as a matrix with one column per record, and the covariance
+matrices of the locus values by recorded generation (a `Dict`). Individuals
+whose development failed are left out.
+"""
+function locus_means(pop::Population)
+    pop.model.architecture isa Developmental ||
+        throw(ArgumentError("locus_means() is for developmental architectures"))
+    reduce(hcat, pop.records.mean_u)
+end
+function locus_covariances(pop::Population)
+    pop.model.architecture isa Developmental ||
+        throw(ArgumentError("locus_covariances() is for developmental architectures"))
+    Dict(zip(pop.records.generation, pop.records.cov_u))
+end
+
+"Number of individuals whose development failed at every recorded generation."
+development_failures(pop::Population) = DataFrame(generation = pop.records.generation,
+                                                  failed = pop.records.failed)
+
 "Genomes of the current population (rows x alleles x individuals)."
 genomes(pop::Population) = pop.genomes
 

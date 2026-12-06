@@ -19,6 +19,11 @@ Components: architectures `additive`, `multilinear` (with `random_epsilon` or
 `mutational_covariance`, `genotypic_values`, `local_effects`, `avg_corr`,
 `autonomy`, `mean_autonomy`, `eigen_variance`.
 
+Not in evomod2: the `developmental` architecture, where the genotypic value is
+any function of the locus values (a phenotype landscape, a gene regulatory
+network, ...), with `locus_values`, `locus_means`, `locus_covariances` and
+`development_failures`; and the `landscape` regime, for any fitness function.
+
 Random numbers come from Julia's default generator, so results agree with
 evomod2 in distribution, not number for number.
 """
@@ -31,6 +36,7 @@ using Random
 using Statistics
 
 export additive, multilinear, binary_b, contribution_matrix, random_epsilon, pairwise_epsilon,
+       developmental, landscape, locus_values, locus_means, locus_covariances, development_failures,
        mutation, hoc_mutation, binary_b_mutation, contribution_mutation,
        free_recombination, genetic_map, linkage,
        wright_fisher, moran, viability_selection,

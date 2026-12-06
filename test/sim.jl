@@ -229,4 +229,118 @@ end
     @test ac.within ≈ [0.8, 0.6] && ac.between ≈ 0.1 && ac.avg_ratio ≈ 7
 end
 
+@testset "developmental architecture" begin
+    # development is any function of the locus values
+    f(u) = [u[1] * u[2], u[1] + u[3]^2]
+    arch = developmental(f, [0.5, 3.0, 1.0])
+    @test (arch.loci, arch.traits) == (3, 2)
+    g = [0.2 0.3 1.0 2.0 0.5 0.5]
+    @test genotypic_value(arch, g) ≈ [1.5, 1.5]
+    @test genotypic_value(developmental((u -> u[1] * u[2], u -> u[1] + u[3]^2), [0.5, 3.0, 1.0]), g) ≈ [1.5, 1.5]
+    @test genotypic_value(developmental(u -> u[1] * u[2], [0.5, 3.0]), g[:, 1:4]) ≈ [1.5]
+    @test genotypic_value(developmental(f, [0.5, 3.0, 1.0]; memoize = 10), g) ≈ [1.5, 1.5]
+    # effect of each locus against its starting value
+    @test local_effects(arch, g) ≈ hcat(f([0.5, 3, 1]) - f([0.5, 3, 1]), f([0.5, 3, 1]) - f([0.5, 3, 1]),
+                                         zeros(2)) atol = 1e-12
+    @test local_effects(arch, [1.0 1.0 1.5 1.5 0.5 0.5])[:, 1] ≈ f([2, 3, 1]) - f([0.5, 3, 1])
+    @test_throws ArgumentError developmental(f, [0.5, 3.0, 1.0]; lower = 1)
+    @test_throws ArgumentError developmental((u, e) -> u[1] + e, [1.0]; environment = randn)
+    @test_throws ArgumentError evomod_model(arch, mutation(0.01, [1.0 0; 0 1]))
+    @test_throws ArgumentError evomod_model(arch, binary_b_mutation(0.01, 0.1, 0.01))
+
+    # a monomorphic start, then mutation with one sd per locus and bounds
+    m = evomod_model(developmental(f, [0.5, 3.0, 1.0]; lower = [0, 0, 0.99], upper = [Inf, Inf, 1.01]),
+                     mutation(0.5, [0.1, 0.0, 5.0]))
+    pop = evolve(m, drift(0); n = 30, seed = 21)
+    @test all(locus_values(pop) .== [0.5, 3.0, 1.0])
+    @test pop.x ≈ repeat(f([0.5, 3.0, 1.0]), 1, 30)
+    evolve(pop, drift(20))
+    u = locus_values(pop)
+    @test var(u[1, :]) > 0 && all(u[1, :] .>= 0)
+    @test all(u[2, :] .== 3.0)
+    @test all(0.99 - 1e-12 .<= u[3, :] .<= 1.01 + 1e-12) && var(u[3, :]) > 0
+    @test locus_means(pop)[:, end] ≈ vec(mean(u, dims = 2))
+    @test locus_covariances(pop)[20] ≈ cov(u')
+    @test mutational_covariance(pop; n = 100).expected_mutations == 0.5 * 6
+
+    # one generation of selection without mutation moves the mean locus values
+    # by the selection differential, Cov(w, u) / mean(w)
+    w(z) = exp(-(z[1] - 4)^2 / 8)
+    m = evomod_model(developmental(u -> u[1] * u[2], [1.0, 3.0]), mutation(0.0, 0.1); init_sd = 0.3)
+    pop = evolve(m, landscape(0, w); n = 100_000, seed = 22)
+    u0 = locus_values(pop)
+    w0 = [w(pop.z[:, i]) for i in 1:pop.n]
+    expected = u0 * w0 ./ sum(w0)
+    @test norm(expected - vec(mean(u0, dims = 2))) > 0.03
+    evolve(pop, landscape(1, w))
+    @test vec(mean(locus_values(pop), dims = 2)) ≈ expected atol = 5 * 0.45 / sqrt(100_000)
+    @test mean_fitness(pop).mean_fitness[1] ≈ mean(w0)
+    # log fitness gives the same run
+    a = evolve(m, landscape(5, w); n = 50, seed = 23)
+    b = evolve(m, landscape(5, z -> -(z[1] - 4)^2 / 8; log = true); n = 50, seed = 23)
+    @test a.genomes ≈ b.genomes
+    @test_throws ArgumentError evolve(m, landscape(2, z -> -1.0); n = 10, seed = 23)
+
+    # neutral equilibrium: locus values have variance 4 n mu sd^2
+    n, mu, sd, loci = 100, 0.05, 0.1, 20
+    m = evomod_model(developmental(u -> sum(u), zeros(loci)), mutation(mu, sd))
+    pop = evolve(m, drift(4000); n = n, record_every = 10, seed = 24)
+    cu = locus_covariances(pop)
+    @test mean(mean(diag(cu[t])) for t in 1000:10:4000) ≈ 4 * n * mu * sd^2 rtol = 0.15
+
+    # adaptation on a curved landscape, with every life cycle
+    for lc in (wright_fisher(), moran(), viability_selection())
+        m = evomod_model(developmental(u -> u[1] * u[2], [0.5, 3.0]), mutation(0.02, 0.05); life_cycle = lc)
+        pop = evolve(m, landscape(600, w); n = 200, record_every = 100, seed = 25)
+        mf = mean_fitness(pop).mean_fitness
+        @test mf[end] > 0.9 > mf[1]
+        @test trait_means(pop).mean_z[end] ≈ 4 atol = 0.5
+    end
+
+    # a landscape that changes in time: fitness(z, t)
+    moving(z, t) = exp(-(z[1] - 0.01t)^2 / 2)
+    m = evomod_model(developmental(u -> u[1], [0.0]), mutation(0.05, 0.1))
+    pop = evolve(m, landscape(500, moving); n = 200, record_every = 100, seed = 26)
+    @test trait_means(pop).mean_z[end] ≈ 5 atol = 1
+
+    # environment inside development: genotypic value in the reference environment
+    arch = developmental((u, e) -> u[1] * (1 + e), [2.0]; environment = () -> 0.25 * randn(), reference = 0.0)
+    m = evomod_model(arch, mutation(0.0, 0.1); init_sd = 0.2)
+    pop = evolve(m, drift(1); n = 20_000, seed = 27)
+    @test pop.x[1, :] ≈ locus_values(pop)[1, :]
+    @test var(pop.z[1, :]) ≈ var(pop.x[1, :]) + 0.25^2 * mean(abs2, pop.x[1, :]) rtol = 0.05
+    @test variances(pop).h2[end] < 0.4
+
+    # failed development: no offspring, and left out of the records
+    arch = developmental(u -> sqrt(u[1]), [0.05]; lethal = DomainError)
+    m = evomod_model(arch, mutation(0.0, 0.1); init_sd = 0.1)
+    pop = evolve(m, drift(0); n = 2000, seed = 28)
+    failed = development_failures(pop).failed
+    @test 200 < failed[1] < 1200
+    @test failed[1] == count(isnan, pop.x[1, :]) == count(<(0), locus_values(pop)[1, :])
+    @test isfinite(trait_means(pop).mean_x[1]) && isfinite(locus_means(pop)[1, 1])
+    # alleles come from viable parents only, so fewer offspring fail (no mutation)
+    evolve(pop, drift(1))
+    @test development_failures(pop).failed[end] < 0.8 * failed[1]
+    pop = evolve(m, landscape(1, z -> 1.0); n = 2000, seed = 28)
+    @test development_failures(pop).failed[end] < 0.8 * failed[1]
+    @test_throws DomainError evolve(evomod_model(developmental(u -> sqrt(u[1]), [0.05]), mutation(0.0, 0.1);
+                                                 init_sd = 0.1), drift(0); n = 2000, seed = 28)
+    # non-finite values are failures too
+    m = evomod_model(developmental(u -> log(max(u[1], 0)), [0.05]), mutation(0.0, 0.1); init_sd = 0.1)
+    @test development_failures(evolve(m, drift(0); n = 500, seed = 29)).failed[1] > 0
+    @test_throws ErrorException evolve(evomod_model(developmental(u -> NaN, [1.0]; traits = 1), mutation(0.0, 0.1)),
+                                       landscape(1, z -> 1.0); n = 10, seed = 30)
+
+    # the analysis tools work on developmental populations
+    m = evomod_model(developmental(f, [0.5, 3.0, 1.0]), mutation(0.02, 0.1); init_sd = 0.1)
+    pop = evolve(m, landscape(50, z -> exp(-sum(abs2, z .- [2, 2]) / 8)); n = 300, seed = 31)
+    a = additive_covariance(pop)
+    @test all(diag(a.additive) .<= diag(a.G) .+ 1e-10)
+    Random.seed!(32)
+    d = g_decomposition(pop; method = :shuffle)
+    @test d.G ≈ d.genic + d.ld
+    @test size(mutational_covariance(pop; n = 200).M) == (2, 2)
+end
+
 end

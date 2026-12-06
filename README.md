@@ -31,11 +31,12 @@ This package is used to prototype models and to cross-check the R package
 | Component | Functions |
 |---|---|
 | Architectures | `additive`, `multilinear` (with `random_epsilon` or `pairwise_epsilon`), `binary_b`, `contribution_matrix` |
+| Development as a function (Julia only) | `developmental(develop, start)`: the genotypic value is any function of the locus values |
 | Mutation | `mutation`, `hoc_mutation`, `binary_b_mutation`, `contribution_mutation` (`persistence` keyword) |
 | Recombination | `free_recombination`, `genetic_map`, `linkage` |
 | Life cycles | `wright_fisher`, `moran`, `viability_selection` |
-| Regimes | `drift`, `stabilizing`, `directional`, `fluctuating` |
-| Results | `trait_means`, `variances`, `g_matrices` (`component = :genic` / `:ld`), `p_matrices`, `mean_fitness`, `genomes` |
+| Regimes | `drift`, `stabilizing`, `directional`, `fluctuating`; `landscape(generations, fitness)` for any fitness function (Julia only) |
+| Results | `trait_means`, `variances`, `g_matrices` (`component = :genic` / `:ld`), `p_matrices`, `mean_fitness`, `genomes`; for `developmental`: `locus_values`, `locus_means`, `locus_covariances`, `development_failures` |
 | Analysis | `g_decomposition` (`method = :shuffle`), `shuffle_genomes`, `additive_covariance`, `mutational_covariance`, `genotypic_values`, `local_effects`, `avg_corr`, `autonomy`, `mean_autonomy`, `eigen_variance` |
 
 ```julia
@@ -54,6 +55,43 @@ and recorded matrices are `Dict`s keyed by generation. Random numbers come
 from Julia's generator, so results agree with evomod2 in distribution, not
 number for number; `validation/cross_check_sim.R` in evomod2 compares the
 two.
+
+### Development as any function
+
+`developmental(develop, start)` is an architecture that evomod2 does not
+have. Each locus holds one number (the sum of its two alleles), and
+`develop(u)` turns the vector of locus values into the genotypic value. It can
+be a phenotype landscape, the steady state of a gene regulatory network, a
+developmental process integrated in time, or any other Julia function. The
+rest of the engine (mutation, linkage, life cycles, records, analysis tools)
+works as for the other architectures. `landscape(generations, fitness)` is a
+regime with an arbitrary fitness function of the traits, `fitness(z)` or
+`fitness(z, generation)`.
+
+```julia
+julia> using EvoMod.Sim
+julia> arch = developmental(u -> u[1] * u[2], [0.5, 3.0])     # one trait, two loci
+julia> model = evomod_model(arch, mutation(0.02, 0.1))        # sd of the effect on an allele
+julia> pop = evolve(model, landscape(3000, z -> exp(-(z[1] - 4)^2 / 2)); n = 500, record_every = 100, seed = 2)
+julia> locus_means(pop)                                       # loci x records
+```
+
+Options of `developmental` (see its docstring):
+
+- `lower`, `upper`: bounds on the locus values.
+- `lethal`: exception types that mean development failed. Such individuals,
+  and those with non-finite values, do not reproduce and are left out of the
+  records; `development_failures(pop)` counts them.
+- `environment = () -> e` with `reference`: each individual develops as
+  `develop(u, e)` in its own environment, and its genotypic value is
+  `develop(u, reference)`. Use it for developmental noise and plasticity.
+- `memoize`: keep developed genotypes, for slow development with repeated
+  genotypes.
+
+[DevModeling.jl](https://github.com/diogro/DevModeling) has an extension for
+this architecture: `developmental(grn)` for its Hill gene regulatory
+networks, and `PointDistribution(pop)` and `sample_moments(pop, n)` to apply
+Rice's phenotype-landscape theory to a simulated population.
 
 ### Other models
 
