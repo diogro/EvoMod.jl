@@ -707,4 +707,94 @@ end
     @test_throws ArgumentError evomod_model(additive(5, 2), binary_b_mutation(0.1, 0.1, 0.1))
 end
 
+@testset "age-structured life cycle" begin
+    # inputs are checked
+    @test_throws ArgumentError age_structured(maturity = -1)
+    @test_throws ArgumentError age_structured(maturity = 3, max_age = 3)
+    @test_throws ArgumentError age_structured(init_age = Int[])
+    @test_throws ArgumentError age_structured(init_age = [-1, 2])
+    @test_throws ArgumentError by_stage(adults = drift(5), juveniles = drift(6))
+    @test_throws ArgumentError by_stage(adults = by_stage(adults = drift(5), juveniles = drift(5)), juveniles = drift(5))
+    plain = evomod_model(additive(5, 2), mutation(0.01, 0.1))
+    @test_throws ArgumentError evolve(plain, by_stage(adults = drift(5), juveniles = drift(5)); n = 20)
+    @test logistic_survival(1) ≈ 1 / (1 + exp(-5)) && logistic_survival(0) ≈ 1 / (1 + exp(5))
+
+    mk(lc; kw...) = evomod_model(additive(5, 2), mutation(0.01, 0.1); init_sd = 0.2, life_cycle = lc, kw...)
+
+    # nobody dies when survival is 1: genomes stay and everybody ages
+    pop = evolve(mk(age_structured(maturity = 3, survival = w -> 1.0)), drift(0); n = 50, seed = 1)
+    g0, a0 = copy(genomes(pop)), copy(pop.life.age)
+    @test all(1 .<= a0 .<= 6)
+    evolve(pop, stabilizing(7; omega = 1))
+    @test genomes(pop) == g0 && pop.life.age == a0 .+ 7
+    s = age_structure(pop)
+    @test names(s) == ["generation", "adults", "juveniles", "mean_age", "died_adults", "died_juveniles"]
+    @test s.adults[end] == 1 && s.mean_age[end] ≈ mean(a0) + 7
+    @test isnan(s.died_adults[1]) && s.died_adults[end] == 0
+    @test s.adults .+ s.juveniles ≈ ones(size(s, 1))
+    @test_throws ArgumentError age_structure(evolve(plain, drift(1); n = 10))
+
+    # under drift, mortality is 1 - survival(1) in both stages
+    pop = evolve(mk(age_structured(maturity = 2, survival = w -> 0.8)), drift(400); n = 500, seed = 2)
+    s = age_structure(pop)
+    @test mean(s.died_adults[2:end]) ≈ 0.2 atol = 0.01
+    @test mean(s.died_juveniles[2:end]) ≈ 0.2 atol = 0.02
+    # stable age distribution: P(age = a) = 0.2 * 0.8^(a - 1), so juveniles are 1 - 0.8^2
+    @test mean(s.juveniles[100:end]) ≈ 1 - 0.8^2 atol = 0.02
+    @test mean(s.mean_age[100:end]) ≈ 1 / 0.2 atol = 0.2
+    @test minimum(pop.life.age) >= 1 && size(genomes(pop), 3) == 500
+
+    # stages can have different survival, and max_age kills
+    pop = evolve(mk(age_structured(maturity = 2, survival = w -> 1.0, juvenile_survival = w -> 0.5, max_age = 6)),
+                 drift(300); n = 400, seed = 3)
+    s = age_structure(pop)
+    @test mean(s.died_juveniles[50:end]) ≈ 0.5 atol = 0.03
+    @test maximum(pop.life.age) <= 7            # age 6 is the last step lived
+    @test_throws ArgumentError evolve(mk(age_structured(survival = w -> 2.0)), drift(1); n = 10)
+
+    # with no adults nobody dies, and development failures die
+    pop = evolve(mk(age_structured(maturity = 10, init_age = 1:1, survival = w -> 0.0)), drift(5); n = 30, seed = 4)
+    @test pop.life.age == fill(6, 30) && all(age_structure(pop).died_juveniles[2:end] .== 0)
+
+    # selection on juveniles only moves the mean to the juvenile optimum; the two optima are kept apart
+    lc = age_structured(maturity = 3)
+    regime = by_stage(adults = drift(600), juveniles = stabilizing(600; omega = 1, theta = [2.0, -1.0]))
+    pop = evolve(mk(lc; env_sd = 0.2), regime; n = 300, record_every = 100, seed = 5)
+    @test pop.life.juvenile_theta == [2.0, -1.0] && pop.theta == [0.0, 0.0]
+    @test pop.records.juvenile_theta[end] == [2.0, -1.0]
+    @test vec(mean(pop.z, dims = 2)) ≈ [2.0, -1.0] atol = 0.3
+    @test !isnan(Sim.mean_fitness(pop).mean_fitness[end])
+    # a juvenile regime without theta continues from the juvenile optimum, and it can move
+    evolve(pop, by_stage(adults = stabilizing(10; omega = 1), juveniles = directional(10; omega = 1, delta_theta = [0.1, 0])))
+    @test pop.life.juvenile_theta ≈ [3.0, -1.0] && pop.theta == [0.0, 0.0]
+    # a plain regime selects both stages alike
+    evolve(pop, stabilizing(3; omega = 1, theta = [0.5, 0.5]))
+    @test pop.life.juvenile_theta == [0.5, 0.5] == pop.theta
+
+    # selection on adult survival alone (no fecundity selection) also moves the mean
+    lc = age_structured(maturity = 1, fecundity_selection = false)
+    pop = evolve(mk(lc), by_stage(adults = stabilizing(500; omega = 1, theta = [1.5, 0.0]), juveniles = drift(500));
+                 n = 300, record_every = 500, seed = 6)
+    @test mean(pop.z[1, :]) > 1.0
+
+    # reproducible, and it works with the other components
+    run(seed) = evolve(mk(age_structured(maturity = 2)), stabilizing(30; omega = 2); n = 60, seed = seed)
+    @test genomes(run(7)) == genomes(run(7)) && run(7).life.age == run(7).life.age
+    lc = age_structured(maturity = 2)
+    bb = evomod_model(binary_b(10, 4; init_b = 0.5), binary_b_mutation(0.01, 0.1, 0.001); init_sd = 0.1, life_cycle = lc)
+    @test evolve(bb, [drift(5), directional(20; omega = 5, delta_theta = fill(0.01, 4))]; n = 50, seed = 8).generation == 25
+    vc = evomod_model(multilinear(5, 2, random_epsilon(2; sd = 0.1)), pleiotropic_mutation(0.01, 0.1, 0.01, 0.1);
+                      init_sd = 0.1, env_sd = 0.5, life_cycle = lc, recombination = linkage(fill(0.1, 7)),
+                      environment = variance_control(3; rate = 0.01, sd = 0.1, init_sd = 0.1))
+    pop = evolve(vc, by_stage(adults = landscape(20, z -> exp(-sum(abs2, z))), juveniles = fluctuating(20; every = 5, step = 0.1, omega = 2));
+                 n = 60, seed = 9)
+    @test size(environmental_variances(pop), 1) == 2 * 21 && size(age_structure(pop), 1) == 21
+    dev = evomod_model(developmental(u -> u[1] * u[2], [1.0, 1.0]), mutation(0.05, 0.1); life_cycle = lc)
+    @test evolve(dev, landscape(20, z -> exp(-(z[1] - 2)^2)); n = 60, seed = 10) isa Sim.Population
+    # lines can be founded with it, and from it
+    base = evolve(mk(lc), stabilizing(10; omega = 2); n = 60, seed = 11)
+    @test all(l -> l.life === nothing, found_lines(base, 3, 6, drift(3); seed = 1).lines)
+    @test all(l -> length(l.life.age) == 6, found_lines(base, 3, 6, drift(3); life_cycle = lc, seed = 1).lines)
+end
+
 end

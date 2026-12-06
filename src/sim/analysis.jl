@@ -129,6 +129,21 @@ function environmental_variances(pop::Population)
 end
 
 """
+    age_structure(pop)
+
+For a population under `age_structured()`, at every recorded time step: the
+fraction of adults and of juveniles, the mean age, and the fraction of the
+adults and of the juveniles that died in the last time step (`NaN` at the
+start and for a stage with no individuals).
+"""
+function age_structure(pop::Population)
+    pop.life === nothing && throw(ArgumentError("this population does not have the age_structured() life cycle"))
+    r = pop.records
+    DataFrame(generation = r.generation, adults = r.adults, juveniles = 1 .- r.adults,
+              mean_age = r.mean_age, died_adults = first.(r.died), died_juveniles = last.(r.died))
+end
+
+"""
     homozygosity(pop)
 
 The fraction of loci whose two alleles are identical at every recorded

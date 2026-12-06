@@ -30,7 +30,10 @@ Inbreeding, as in evomod2: the `sib_mating` and `selfing` life cycles,
 Not in evomod2: the `developmental` architecture, where the genotypic value is
 any function of the locus values (a phenotype landscape, a gene regulatory
 network, ...), with `locus_values`, `locus_means`, `locus_covariances` and
-`development_failures`; and the `landscape` regime, for any fitness function.
+`development_failures`; the `landscape` regime, for any fitness function; and
+the `age_structured` life cycle (overlapping generations with ages, juveniles
+and adults), with the `by_stage` regime for different selection on each stage
+and `age_structure`.
 
 Random numbers come from Julia's default generator, so results agree with
 evomod2 in distribution, not number for number.
@@ -49,6 +52,7 @@ export additive, multilinear, binary_b, contribution_matrix, random_epsilon, pai
        free_recombination, genetic_map, linkage,
        variance_control, environmental_variances, homozygosity, canalizer_values,
        wright_fisher, moran, viability_selection, sib_mating, selfing,
+       age_structured, by_stage, age_structure, logistic_survival,
        found_lines, line_variances, line_summary,
        evomod_model, drift, stabilizing, directional, fluctuating, evolve,
        trait_means, variances, mean_fitness, g_matrices, p_matrices, genomes,

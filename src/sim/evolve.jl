@@ -17,6 +17,14 @@ end
 struct Selfing <: LifeCycle
     parents::Int
 end
+struct AgeStructured{S, J} <: LifeCycle
+    maturity::Int
+    survival::S
+    juvenile_survival::J
+    max_age::Int                   # typemax(Int): no limit
+    fecundity_selection::Bool
+    init_age::Any
+end
 
 """
     wright_fisher(; selfing = true)
@@ -32,6 +40,7 @@ Life cycles, as in evomod2.
   probability proportional to fitness. A dam can be her own sire (probability
   about `1/n`); with `selfing = false` she never is.
 - `moran()`: overlapping generations (`n` birth-death events per generation).
+  See `age_structured` for overlapping generations with ages and stages.
 - `viability_selection()`: separate sexes, `mates` random males per female,
   `offspring_per_mate` offspring each, viability selection on zygotes and
   regulation back to `n` (Jones, Arnold & Burger).
@@ -66,6 +75,75 @@ function selfing(parents::Integer = 1)
     parents >= 1 || throw(ArgumentError("parents must be a positive whole number"))
     Selfing(parents)
 end
+
+"""
+    logistic_survival(w)
+
+The default survival probability of `age_structured()`, as a function of the
+fitness `w` relative to the fittest individual of the same stage:
+`1 / (1 + exp(5 - 10 w))`, from 0.7% for `w = 0` to 99.3% for `w = 1`.
+"""
+logistic_survival(w) = 1 / (1 + exp(5 - 10 * w))
+
+"""
+    age_structured(; maturity = 1, survival = logistic_survival, juvenile_survival = survival,
+                   max_age = nothing, fecundity_selection = true,
+                   init_age = 1:max(1, 2 * maturity))
+
+A life cycle with overlapping generations, ages and two stages, which evomod2
+does not have. The age of an individual is the number of time steps it has
+been in, counting the current one. It is a juvenile while its age is at most
+`maturity`, that is, for its first `maturity` time steps, and an adult after
+that (`maturity = 0`: no juvenile stage). The
+population size is constant. One generation of a regime is one time step:
+
+1. Fitness comes from the regime. With a `by_stage` regime, adults and
+   juveniles are under different selection. Fitness is taken relative to the
+   fittest individual of the same stage (between 0 and 1).
+2. Each individual survives with probability `survival(w)` (adults) or
+   `juvenile_survival(w)` (juveniles), functions of its relative fitness `w`.
+   Individuals older than `max_age` and individuals whose development failed
+   die.
+3. Each dead individual is replaced by a newborn of two adults that
+   survived the step, drawn with probability proportional to fitness, or
+   uniformly with `fecundity_selection = false`. Mutation happens in the
+   newborn. If no adult can reproduce, nobody dies in that step.
+4. Everybody ages by one step.
+
+Under `drift` every individual has relative fitness 1, so mortality is
+`1 - survival(1)` per step. The ages of a new population are drawn from
+`init_age` (a range or a vector).
+
+`age_structure(pop)` gives the fraction of adults, the mean age and the
+mortality of each stage at the recorded time steps, and `pop.life.age` the
+current ages.
+
+    lc = age_structured(maturity = 5)
+    model = evomod_model(additive(20, 2), mutation(0.01, 0.1); life_cycle = lc)
+    regime = by_stage(adults = directional(2000; omega = 5, delta_theta = [0.01, 0]),
+                      juveniles = stabilizing(2000; omega = 5))
+    pop = evolve(model, regime; n = 500, record_every = 50)
+"""
+function age_structured(; maturity::Integer = 1, survival = logistic_survival,
+                        juvenile_survival = survival, max_age = nothing,
+                        fecundity_selection::Bool = true, init_age = 1:max(1, 2 * maturity))
+    maturity >= 0 || throw(ArgumentError("maturity must not be negative"))
+    max_age === nothing || max_age > maturity ||
+        throw(ArgumentError("max_age must be larger than maturity, or no individual reproduces"))
+    (!isempty(init_age) && all(a -> a isa Integer && a >= 0, init_age)) ||
+        throw(ArgumentError("init_age must be a range or vector of whole numbers, none negative"))
+    AgeStructured(Int(maturity), survival, juvenile_survival,
+                  max_age === nothing ? typemax(Int) : Int(max_age), fecundity_selection, init_age)
+end
+
+# Ages and the juvenile optimum of a population under age_structured()
+mutable struct AgeState
+    age::Vector{Int}
+    juvenile_theta::Vector{Float64}
+    died::Vector{Float64}          # fraction of adults and of juveniles that died in the last step
+end
+life_state(::LifeCycle, n, p) = nothing
+life_state(lc::AgeStructured, n, p) = AgeState(rand(lc.init_age, n), zeros(p), [NaN, NaN])
 
 # life cycles that mate two distinct individuals
 needs_two(lc::LifeCycle) = false
@@ -174,6 +252,33 @@ struct Landscape <: Regime
     log::Bool
 end
 
+struct ByStage <: Regime
+    generations::Int
+    adults::Regime
+    juveniles::Regime
+end
+
+"""
+    by_stage(; adults, juveniles)
+
+A regime for the `age_structured()` life cycle with different selection on
+adults and on juveniles. Each is any other regime (`drift`, `stabilizing`,
+`directional`, `fluctuating`, `landscape`), with the same number of
+generations. The juvenile optimum is kept apart from the adult one: a
+juvenile regime without `theta` continues from the juvenile optimum of the
+previous regime (zero at the start), and a regime that is not `by_stage`
+selects both stages alike and sets the juvenile optimum to the adult one.
+
+    by_stage(adults = directional(1000; omega = 5, delta_theta = [0.01, 0]),
+             juveniles = stabilizing(1000; omega = 5, theta = [0, 0]))
+"""
+function by_stage(; adults::Regime, juveniles::Regime)
+    (adults isa ByStage || juveniles isa ByStage) && throw(ArgumentError("by_stage regimes do not nest"))
+    adults.generations == juveniles.generations ||
+        throw(ArgumentError("the adult and juvenile regimes must have the same number of generations"))
+    ByStage(adults.generations, adults, juveniles)
+end
+
 """
     landscape(generations, fitness; log = false)
 
@@ -237,7 +342,7 @@ function (f::LandscapeFitness)(z)
     log(w)
 end
 
-has_theta(r::Regime) = !(r isa Drift || r isa Landscape)
+has_theta(r::Regime) = !(r isa Drift || r isa Landscape || r isa ByStage)
 
 function regime_fitness(r::Regime, theta, p)
     r isa Drift && return nothing
@@ -250,6 +355,53 @@ end
 
 set_generation!(f, t) = nothing
 set_generation!(f::LandscapeFitness, t) = (f.generation[] = t; nothing)
+
+# The selection of one regime while it runs: the optimum, which moves, and the
+# log fitness function
+struct Selection
+    regime::Regime
+    selective::Bool
+    theta::Vector{Float64}         # shared with the fitness function
+    logfit::Any
+    delta::Vector{Float64}
+    step::Vector{Float64}          # fluctuating regimes
+    block::Vector{Int}
+    lower::Float64
+    upper::Float64
+end
+
+# `theta` is the current optimum; it is moved in place unless the regime sets its own
+function Selection(r::Regime, theta::Vector{Float64}, p::Int)
+    if has_theta(r) && r.theta !== nothing
+        length(r.theta) == p || throw(ArgumentError("theta must have length $p"))
+        theta = collect(float.(r.theta))
+    end
+    logfit = regime_fitness(r, theta, p)
+    delta = r isa Directional ? r.delta_theta : zeros(p)
+    length(delta) == p || throw(ArgumentError("delta_theta must have length $p"))
+    step, block, lower, upper = Float64[], Int[], -Inf, Inf
+    if r isa Fluctuating
+        step = r.step isa Number ? fill(float(r.step), p) : collect(float.(r.step))
+        block = blocks_of(r.structure, p)
+        lower, upper = r.bounds === nothing ? (-Inf, Inf) : r.bounds
+        any((theta .< lower) .| (theta .> upper)) &&
+            throw(ArgumentError("the optimum at the start of a fluctuating regime is outside bounds"))
+    end
+    Selection(r, !(r isa Drift), theta, logfit, delta, step, block, lower, upper)
+end
+
+# Move the optimum for generation `g` of the regime (0-based)
+function advance!(s::Selection, g::Int, generation::Int)
+    s.theta .+= s.delta
+    r = s.regime
+    if r isa Fluctuating && g > 0 && g % r.every == 0
+        fluctuate!(s.theta, s.step, s.block, s.lower, s.upper)
+    end
+    set_generation!(s.logfit, generation)
+end
+
+# Individuals whose development failed do not reproduce under drift either
+log_weight(s::Selection, z) = s.selective ? s.logfit(z) : isnan(z[1]) ? -Inf : 0.0
 
 omega_matrix(omega, p) = omega isa Number ? omega * Matrix{Float64}(I, p, p) : Matrix{Float64}(omega)
 
@@ -299,11 +451,16 @@ mutable struct Records
     homozygosity::Vector{Vector{Float64}}  # architecture's loci, variance-control loci
     mean_m::Vector{Vector{Float64}}        # variance-control loci: mean and variance of m
     var_m::Vector{Vector{Float64}}
+    adults::Vector{Float64}                # age_structured: fraction of adults, mean age,
+    mean_age::Vector{Float64}              # mortality of adults and juveniles in the last
+    died::Vector{Vector{Float64}}          # step, and the juvenile optimum
+    juvenile_theta::Vector{Vector{Float64}}
 end
 Records() = Records(Int[], Vector{Float64}[], Vector{Float64}[], Vector{Float64}[],
                     Matrix{Float64}[], Matrix{Float64}[], Matrix{Float64}[], Float64[], Int[],
                     Vector{Float64}[], Matrix{Float64}[], Vector{Float64}[], Vector{Float64}[],
-                    Vector{Float64}[], Vector{Float64}[])
+                    Vector{Float64}[], Vector{Float64}[],
+                    Float64[], Float64[], Vector{Float64}[], Vector{Float64}[])
 
 # Fraction of loci, in the given allele columns, whose two alleles are
 # identical, over all individuals; NaN if there are no such loci.
@@ -329,6 +486,19 @@ mutable struct Population
     record_every::Int
     records::Records
     regimes::Vector{Any}
+    life::Union{Nothing, AgeState}   # ages, under age_structured()
+end
+
+is_adult(pop::Population, i::Int) = pop.life === nothing || pop.life.age[i] > pop.model.life_cycle.maturity
+
+function record_life!(rec::Records, pop::Population, juvenile_theta)
+    st = pop.life
+    st === nothing && return
+    push!(rec.adults, count(i -> is_adult(pop, i), 1:pop.n) / pop.n)
+    push!(rec.mean_age, mean(st.age))
+    push!(rec.died, copy(st.died))
+    push!(rec.juvenile_theta, copy(juvenile_theta))
+    nothing
 end
 
 Base.show(io::IO, p::Population) =
@@ -538,6 +708,43 @@ function generation!(::Moran, pop, buffer, w, selective, logfit, shift)
     buffer
 end
 
+# One time step with overlapping generations: `w` is the fitness relative to
+# the fittest individual of the same stage.
+function generation!(lc::AgeStructured, pop, buffer, w, selective, logfit, shift)
+    m, n, st = pop.model, pop.n, pop.life
+    adult = [is_adult(pop, i) for i in 1:n]
+    dies = falses(n)
+    for i in 1:n
+        if isnan(pop.z[1, i]) || st.age[i] > lc.max_age
+            dies[i] = true
+        else
+            s = adult[i] ? lc.survival(w[i]) : lc.juvenile_survival(w[i])
+            0 <= s <= 1 || throw(ArgumentError("survival must return a probability (got $s)"))
+            dies[i] = rand() >= s
+        end
+    end
+    parents = [i for i in 1:n if adult[i] && !dies[i] && w[i] > 0]
+    if isempty(parents)
+        st.died = [any(adult) ? 0.0 : NaN, all(adult) ? NaN : 0.0]
+    else
+        na = count(adult)
+        st.died = [na == 0 ? NaN : count(dies .& adult) / na,
+                   na == n ? NaN : count(dies .& .!adult) / (n - na)]
+        cumw = cumsum(lc.fecundity_selection ? w[parents] : ones(length(parents)))
+        kid = zeros(size(pop.genomes, 1), size(pop.genomes, 2))
+        for i in findall(dies)
+            sire, dame = parents[sample_weighted(cumw)], parents[sample_weighted(cumw)]
+            offspring!(m.recombination, view(pop.genomes, :, :, sire), view(pop.genomes, :, :, dame), kid)
+            mutate_genome!(m, kid)
+            pop.genomes[:, :, i] = kid
+            phenotype!(pop.x, pop.z, i, m, kid)
+            st.age[i] = 0                  # age 1 in its first time step
+        end
+    end
+    st.age .+= 1
+    buffer
+end
+
 function generation!(lc::ViabilitySelection, pop, buffer, w, selective, logfit, shift)
     m = pop.model
     n = pop.n
@@ -620,7 +827,8 @@ function evolve(model::Model, regimes; n::Integer, record_every::Integer = 1, se
             z[:, i] .+= phenotype(arch, trait_part(model, view(genomes, :, :, i)), x[:, i]) .- x[:, i]
         end
     end
-    pop = Population(model, n, genomes, x, z, 0, zeros(p), record_every, Records(), Any[])
+    pop = Population(model, n, genomes, x, z, 0, zeros(p), record_every, Records(), Any[],
+                     life_state(model.life_cycle, n, p))
     run_regimes!(pop, regimes, true)
 end
 
@@ -630,70 +838,79 @@ function evolve(pop::Population, regimes; record_every::Integer = pop.record_eve
     run_regimes!(pop, regimes, false)
 end
 
+# The selection on adults and on juveniles for a regime (the same object unless
+# the regime is by_stage)
+function stage_selections(r::Regime, theta, juvenile_theta, p)
+    r isa ByStage || (s = Selection(r, theta, p); return s, s)
+    Selection(r.adults, theta, p), Selection(r.juveniles, juvenile_theta, p)
+end
+
+log_weights(pop::Population, sa::Selection, sj::Selection) =
+    [log_weight(sa === sj || is_adult(pop, i) ? sa : sj, view(pop.z, :, i)) for i in 1:pop.n]
+
+mean_w(pop::Population, sa::Selection, sj::Selection) =
+    (sa.selective || sj.selective) ? mean(exp, log_weights(pop, sa, sj)) : NaN
+
+# Fitness relative to the fittest individual: of the population, or of the
+# same stage under age_structured()
+relative_weights(::LifeCycle, pop, logw) = (shift = maximum(logw); (exp.(logw .- shift), shift))
+function relative_weights(::AgeStructured, pop, logw)
+    w = zeros(pop.n)
+    for stage in (true, false)
+        idx = findall(i -> is_adult(pop, i) == stage, 1:pop.n)
+        isempty(idx) && continue
+        shift = maximum(view(logw, idx))
+        shift == -Inf || (w[idx] = exp.(logw[idx] .- shift))
+    end
+    w, 0.0
+end
+
 function run_regimes!(pop::Population, regimes, record_start::Bool)
     regimes = regimes isa Regime ? [regimes] : collect(regimes)
     m = pop.model
     needs_two(m.life_cycle) && pop.n < 2 &&
         throw(ArgumentError("this life cycle needs at least 2 individuals"))
+    staged = pop.life !== nothing
+    staged || !any(r -> r isa ByStage, regimes) ||
+        throw(ArgumentError("by_stage regimes need the age_structured() life cycle"))
     p = ntraits(m)
-    arch = m.architecture
     theta = copy(pop.theta)
-    mean_w(logfit) = mean(exp(logfit(view(pop.z, :, i))) for i in 1:pop.n)
+    juvenile_theta = staged ? copy(pop.life.juvenile_theta) : theta
     if record_start
-        r1 = regimes[1]
-        first_theta = (!has_theta(r1) || r1.theta === nothing) ? theta : collect(float.(r1.theta))
-        f0 = regime_fitness(r1, first_theta, p)
-        set_generation!(f0, pop.generation)
-        record!(pop.records, pop.generation, first_theta, pop.x, pop.z, m, pop.genomes,
-                f0 === nothing ? NaN : mean_w(f0))
+        sa, sj = stage_selections(regimes[1], copy(theta), copy(juvenile_theta), p)
+        set_generation!(sa.logfit, pop.generation)
+        set_generation!(sj.logfit, pop.generation)
+        record!(pop.records, pop.generation, sa.theta, pop.x, pop.z, m, pop.genomes, mean_w(pop, sa, sj))
+        record_life!(pop.records, pop, sj.theta)
     end
     buffer = similar(pop.genomes)
-    w = ones(pop.n)
     for r in regimes
-        selective = !(r isa Drift)
-        if has_theta(r) && r.theta !== nothing
-            length(r.theta) == p || throw(ArgumentError("theta must have length $p"))
-            theta = collect(float.(r.theta))
-        end
-        logfit = regime_fitness(r, theta, p)
-        delta = r isa Directional ? r.delta_theta : zeros(p)
-        length(delta) == p || throw(ArgumentError("delta_theta must have length $p"))
-        if r isa Fluctuating
-            step = r.step isa Number ? fill(float(r.step), p) : collect(float.(r.step))
-            block = blocks_of(r.structure, p)
-            lower, upper = r.bounds === nothing ? (-Inf, Inf) : r.bounds
-            any((theta .< lower) .| (theta .> upper)) &&
-                throw(ArgumentError("the optimum at the start of a fluctuating regime is outside bounds"))
-        end
+        sa, sj = stage_selections(r, theta, juvenile_theta, p)
+        theta, juvenile_theta = sa.theta, sj.theta
         for g in 0:(r.generations - 1)
-            theta .+= delta
-            if r isa Fluctuating && g > 0 && g % r.every == 0
-                fluctuate!(theta, step, block, lower, upper)
+            advance!(sa, g, pop.generation)
+            sa === sj || advance!(sj, g, pop.generation)
+            logw = log_weights(pop, sa, sj)
+            if maximum(logw) == -Inf
+                sa.selective || sj.selective ||
+                    error("no individual developed at generation $(pop.generation)")
+                error("no individual can reproduce at generation $(pop.generation): " *
+                      "all developments failed or all fitness values are zero")
             end
-            set_generation!(logfit, pop.generation)
-            shift = 0.0
-            if selective
-                logw = [logfit(view(pop.z, :, i)) for i in 1:pop.n]
-                shift = maximum(logw)
-                shift == -Inf && error("no individual can reproduce at generation $(pop.generation): " *
-                                       "all developments failed or all fitness values are zero")
-                w = exp.(logw .- shift)
-            else
-                # individuals whose development failed do not reproduce under drift either
-                w = [isnan(pop.z[1, i]) ? 0.0 : 1.0 for i in 1:pop.n]
-                sum(w) > 0 || error("no individual developed at generation $(pop.generation)")
-            end
-            buffer = generation!(m.life_cycle, pop, buffer, w, selective, logfit, shift)
+            w, shift = relative_weights(m.life_cycle, pop, logw)
+            buffer = generation!(m.life_cycle, pop, buffer, w, sa.selective, sa.logfit, shift)
             pop.generation += 1
             if pop.generation % pop.record_every == 0
-                set_generation!(logfit, pop.generation)
-                record!(pop.records, pop.generation, theta, pop.x, pop.z, m, pop.genomes,
-                        selective ? mean_w(logfit) : NaN)
+                set_generation!(sa.logfit, pop.generation)
+                set_generation!(sj.logfit, pop.generation)
+                record!(pop.records, pop.generation, theta, pop.x, pop.z, m, pop.genomes, mean_w(pop, sa, sj))
+                record_life!(pop.records, pop, juvenile_theta)
             end
         end
         push!(pop.regimes, r)
     end
     pop.theta = theta
+    staged && (pop.life.juvenile_theta = copy(juvenile_theta))
     pop
 end
 
@@ -765,7 +982,7 @@ function found_lines(pop::Population, lines::Integer, size::Integer, regimes;
         founders = sort(randperm(pop.n)[1:size])
         line = Population(model, size, pop.genomes[:, :, founders], pop.x[:, founders],
                           pop.z[:, founders], pop.generation, copy(pop.theta), record_every,
-                          Records(), Any[])
+                          Records(), Any[], life_state(life_cycle, size, ntraits(model)))
         run_regimes!(line, regimes, true)
     end
     out = Vector{Population}(undef, lines)

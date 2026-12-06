@@ -13,18 +13,12 @@ package with that model and several extensions.
 `EvoMod.Sim` is the main engine: a port of the R package
 [evomod2](https://github.com/diogro/evomod2), used to prototype models and to
 cross-check it. It includes the model of the paper (`binary_b`) and
-pleiotropic vector mutation (`pleiotropic_mutation`). Two older modules remain:
+pleiotropic vector mutation (`pleiotropic_mutation`).
 
-| Module | Model |
-|---|---|
-| `EvoMod.Growth` | Overlapping generations: juveniles, adults, mortality |
-| `EvoMod.Multilinear` | Allelic effect vectors; additive, or pairwise multilinear epistasis (Hansen & Wagner 2001). An independent implementation of models that `Sim` also has, used to cross-check evomod2 |
-
-Each module documents its assumptions (`?EvoMod.Growth` in the REPL).
-The `BinaryB` and `PleiotropicVectors` modules of versions up to 0.4.0 were
-removed in 0.5.0, because `Sim` covers them (see "Other models" below), and
-so was `BMatrix`, a search for binary matrices that no model used.
-`Antagonistic` (entries of `b` in {-1, 0, 1}) was removed in 0.6.0.
+The older modules of this package, each with its own simulation loop, were
+removed because `Sim` covers them (see "Older modules" below): `BinaryB`,
+`PleiotropicVectors` and `BMatrix` in 0.5.0, `Antagonistic` in 0.6.0, and
+`Growth` and `Multilinear` in 0.7.0.
 
 ### EvoMod.Sim: the evomod2 engine in Julia
 
@@ -37,6 +31,7 @@ so was `BMatrix`, a search for binary matrices that no model used.
 | Mutation | `mutation`, `hoc_mutation`, `binary_b_mutation`, `contribution_mutation` (`persistence` keyword); `pleiotropic_mutation` (size and direction of effect vectors mutate at separate rates) |
 | Recombination | `free_recombination`, `genetic_map`, `linkage` |
 | Life cycles | `wright_fisher` (`selfing = false` forbids selfing), `moran`, `viability_selection`, `sib_mating`, `selfing` |
+| Ages and stages (Julia only) | `age_structured` life cycle (juveniles and adults, mortality by fitness), `by_stage` regime, `age_structure` |
 | Inbred lines | `found_lines`, `line_variances`, `line_summary` |
 | Environment | `variance_control`: loci that set each individual's environmental variance (exponential, linear or quadratic scale, dominance, per trait or shared) |
 | Regimes | `drift`, `stabilizing`, `directional`, `fluctuating`; `landscape(generations, fitness)` for any fitness function (Julia only) |
@@ -142,29 +137,50 @@ this architecture: `developmental(grn)` for its Hill gene regulatory
 networks, and `PointDistribution(pop)` and `sample_moments(pop, n)` to apply
 Rice's phenotype-landscape theory to a simulated population.
 
-### Other models
+### Ages and stages
 
-The older modules share another interface. The multilinear model, for example:
+`age_structured()` is a life cycle with overlapping generations in which
+individuals have an age and are juveniles for their first `maturity` time
+steps. It replaces the old `Growth` module and works with every
+architecture, mutation model, recombination map and regime, with variance
+control and with `developmental`. In each time step individuals die with a
+probability that depends on their fitness relative to the fittest of their
+stage, and each one is replaced by an offspring of two surviving adults.
+`by_stage` puts adults and juveniles under different selection.
 
 ```julia
-julia> using EvoMod, EvoMod.Multilinear, LinearAlgebra
-julia> eps = random_epsilon(2; sd = 0.05)          # p x p x p, symmetric in the last two indices
-julia> par = Params(50, 2; mu = 0.005, mutation_cov = 0.05, v_e = 1.0, epsilon = eps)
-julia> pop = run_pop(par, 1000, ["Stab", "Direct"], [2000, 2000];
-                     delta_theta = [0.005, 0.0], omega = 20 * Matrix(1.0I, 2, 2), thin = 20)
+julia> lc = age_structured(maturity = 5)
+julia> model = evomod_model(additive(20, 2), mutation(0.01, 0.1); init_sd = 0.1, env_sd = 0.5, life_cycle = lc)
+julia> regime = by_stage(adults = directional(2000; omega = 5, delta_theta = [0.01, 0]),
+                         juveniles = stabilizing(2000; omega = 5))
+julia> pop = evolve(model, regime; n = 500, record_every = 100, seed = 1)
+julia> age_structure(pop)     # adults, juveniles, mean age and mortality of each stage
+julia> pop.life.age           # current ages
 ```
 
-`run_pop` takes a list of regimes ("Drift": no selection; names starting with
-"Dire": the optimum moves by `delta_theta` each generation; anything else:
-stabilizing selection) and records `moments(pop)` every `thin` generations in
-`pop.moments`.
+Options (see `?age_structured`):
 
-Two modules were removed in 0.5.0. Their models in `Sim`:
+- `survival`, `juvenile_survival`: survival probability as a function of
+  relative fitness. The default, `logistic_survival`, is the rule of the old
+  module, `1 / (1 + exp(5 - 10 w))`.
+- `max_age`: individuals older than this die.
+- `fecundity_selection = false`: parents are drawn uniformly among surviving
+  adults, so selection acts on survival only.
+- `init_age`: the ages of a new population.
+
+With `binary_b`, `init_b = 0.5` and `init_age = 1:100` this is the model of
+the old module, and replicate runs of the two agree in distribution.
+
+### Older modules
+
+The models of the removed modules in `Sim`:
 
 | Removed | In `EvoMod.Sim` |
 |---|---|
+| `Growth` | `age_structured(maturity = ...)` with `binary_b`, and `by_stage` for the adult and juvenile surfaces |
 | `BinaryB` | `binary_b(loci, traits)` with `binary_b_mutation(rate, sd, rate_b)` and `env_sd` |
 | `PleiotropicVectors` | `additive(loci, traits)` with `pleiotropic_mutation`, which mutates size and direction at separate rates (the old module changed both in every mutation) |
+| `Multilinear` | `additive` or `multilinear` (with `random_epsilon`) and `mutation(rate, sd)` |
 | `PleiotropicVectors` with epistasis | `multilinear` with `pairwise_epsilon` (a tensor per pair of loci, not the old coefficients per pair of alleles) |
 
 `classify_direction` (the old `PleiotropicVectors.classifyBj`) classifies
@@ -174,8 +190,7 @@ Modular, Antagonistic, Integrated or Intra module.
 Requirements
 ------------
 
-Julia 1.10 or later for the package, 1.11 or later for the notebooks
-(install with [juliaup](https://github.com/JuliaLang/juliaup)).
+Julia 1.10 or later (install with [juliaup](https://github.com/JuliaLang/juliaup)).
 
 Using the package
 -----------------
@@ -193,19 +208,3 @@ julia> avg_corr(G)                    # mean correlation within modules, between
 ```
 
 Run the tests with `]test`.
-
-Notebooks
----------
-
-`notebooks/` has one notebook for each of the older modules, with the
-parameters used in the original explorations. They use their own environment (`notebooks/Project.toml`,
-which loads this package from `..`) and Gadfly for plots; figures are written to
-`notebooks/figures/`. To run them in Jupyter, install the Julia kernel once:
-
-```julia
-using Pkg; Pkg.add("IJulia"); using IJulia; installkernel("Julia")
-```
-
-The default parameters are for full runs (thousands of individuals and
-generations) and can take a long time; reduce `n_e` and the generation counts
-to explore.
