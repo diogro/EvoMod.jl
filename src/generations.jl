@@ -1,7 +1,7 @@
-# Discrete-generation population machinery shared by the Antagonistic
-# and Multilinear models.
+# Discrete-generation population machinery used by the Multilinear
+# model.
 #
-# This file is `include`d inside each model module. The including module must
+# This file is `include`d inside the model module, which must
 # define a mutable struct `Individual` with fields `m` (number of alleles,
 # 2 x loci), `p` (number of traits) and `z` (phenotype), plus:
 #

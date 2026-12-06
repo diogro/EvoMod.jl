@@ -242,7 +242,7 @@ moments!(pop::Population) = push!(pop.moments, moments(pop))
     run_pop(ind, n_e, selectionRegimes, regimeGenerations; a_theta, a_delta_theta, a_omega, j_theta, j_delta_theta, j_omega, thin = 100, progress = true)
     run_pop(pop, selectionRegimes, regimeGenerations; ...)
 
-As `run_pop` of the other models (see `?EvoMod.Antagonistic.run_pop`), with separate adult (`a_`) and juvenile (`j_`) fitness
+As `run_pop` of the other models (see `?EvoMod.Multilinear.run_pop`), with separate adult (`a_`) and juvenile (`j_`) fitness
 surfaces. Generations are time steps.
 """
 function run_pop(ind::Individual, n_e::Integer,

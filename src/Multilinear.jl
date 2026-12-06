@@ -187,7 +187,12 @@ function mutation!(pop::Population)
     end
 end
 
-"Free recombination; see `Antagonistic.cross!`."
+"""
+    cross!(ind_1, ind_2, new_ind, alele_1, alele_2)
+
+Free recombination: alleles `2l - 1` and `2l` of locus `l` in the offspring
+are a random allele of that locus from `ind_1` and from `ind_2`.
+"""
 function cross!(ind_1::Individual, ind_2::Individual, new_ind::Individual,
                 alele_1::Vector{Int}, alele_2::Vector{Int})
     rand!(alele_1, 0:1)

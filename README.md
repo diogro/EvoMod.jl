@@ -13,19 +13,18 @@ package with that model and several extensions.
 `EvoMod.Sim` is the main engine: a port of the R package
 [evomod2](https://github.com/diogro/evomod2), used to prototype models and to
 cross-check it. It includes the model of the paper (`binary_b`) and
-pleiotropic vector mutation (`pleiotropic_mutation`). Three older modules have
-models that `Sim` does not:
+pleiotropic vector mutation (`pleiotropic_mutation`). Two older modules remain:
 
 | Module | Model |
 |---|---|
-| `EvoMod.Antagonistic` | Entries of the ontogenetic matrix `b` in {-1, 0, 1}; classification of effect vectors |
 | `EvoMod.Growth` | Overlapping generations: juveniles, adults, mortality |
 | `EvoMod.Multilinear` | Allelic effect vectors; additive, or pairwise multilinear epistasis (Hansen & Wagner 2001). An independent implementation of models that `Sim` also has, used to cross-check evomod2 |
 
-Each module documents its assumptions (`?EvoMod.Antagonistic` in the REPL).
+Each module documents its assumptions (`?EvoMod.Growth` in the REPL).
 The `BinaryB` and `PleiotropicVectors` modules of versions up to 0.4.0 were
 removed in 0.5.0, because `Sim` covers them (see "Other models" below), and
 so was `BMatrix`, a search for binary matrices that no model used.
+`Antagonistic` (entries of `b` in {-1, 0, 1}) was removed in 0.6.0.
 
 ### EvoMod.Sim: the evomod2 engine in Julia
 

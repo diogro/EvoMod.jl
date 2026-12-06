@@ -4,7 +4,6 @@ using Random
 using Statistics
 using Test
 
-const A = EvoMod.Antagonistic
 const GR = EvoMod.Growth
 const ML = EvoMod.Multilinear
 
@@ -78,21 +77,6 @@ function check_generations(M, base_ind; n = 60)
     # moments are recorded before the optimum moves in that generation
     @test run.moments[end]["theta"] ≈ 59 .* delta
     run
-end
-
-@testset "Antagonistic" begin
-    base = A.Individual(20, 4, 0.01, 0.001, 0.1)
-    run = check_generations(A, base)
-    @test all(x -> x in (-1, 0, 1), run[1].b)
-    @test run[1].z == run[1].b * run[1].y
-    @test sum(run.moments[end]["count_b"].count) == base.m
-    @test A.classifyBj([1, -1, 0, 0]) == "Modular"   # classes use |b| first
-    @test A.classifyBj([1, 1, -1, -1]) == "Antagonistic"
-    @test A.classifyBj([0, 1, 0, -1]) == "Antagonistic"
-    @test A.classifyBj([1, 1, 0, 0]) == "Modular"
-    @test A.classifyBj([0, 0, -1, 0]) == "Local"
-    @test A.classifyBj([1, 1, 1, 1]) == "Integrated"
-    @test A.classifyBj([0, 0, 0, 0]) == "Neutral"
 end
 
 @testset "classify_direction" begin
