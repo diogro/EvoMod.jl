@@ -10,14 +10,22 @@ statistics and analysis tools as the R package evomod2
 
 Components: architectures `additive`, `multilinear` (with `random_epsilon` or
 `pairwise_epsilon`), `binary_b`, `contribution_matrix`; mutation `mutation`,
-`hoc_mutation`, `binary_b_mutation`, `contribution_mutation`; recombination
+`hoc_mutation`, `pleiotropic_mutation`, `binary_b_mutation`, `contribution_mutation`; recombination
 `free_recombination`, `genetic_map`, `linkage`; life cycles `wright_fisher`,
-`moran`, `viability_selection`; regimes `drift`, `stabilizing`,
+`moran`, `viability_selection`, `sib_mating`, `selfing`; regimes `drift`, `stabilizing`,
 `directional`, `fluctuating`. Results: `trait_means`, `variances`,
 `g_matrices`, `p_matrices`, `mean_fitness`, `genomes`. Analysis:
 `g_decomposition`, `shuffle_genomes`, `additive_covariance`,
 `mutational_covariance`, `genotypic_values`, `local_effects`, `avg_corr`,
 `autonomy`, `mean_autonomy`, `eigen_variance`.
+
+Variance control, as in evomod2: `variance_control` loci set the
+environmental variance of each individual (`environment` in `evomod_model`),
+with `environmental_variances`, `homozygosity` and `canalizer_values`.
+
+Inbreeding, as in evomod2: the `sib_mating` and `selfing` life cycles,
+`wright_fisher(selfing = false)`, and `found_lines` with `line_variances` and
+`line_summary` to make and summarise inbred lines.
 
 Not in evomod2: the `developmental` architecture, where the genotypic value is
 any function of the locus values (a phenotype landscape, a gene regulatory
@@ -37,9 +45,11 @@ using Statistics
 
 export additive, multilinear, binary_b, contribution_matrix, random_epsilon, pairwise_epsilon,
        developmental, landscape, locus_values, locus_means, locus_covariances, development_failures,
-       mutation, hoc_mutation, binary_b_mutation, contribution_mutation,
+       mutation, hoc_mutation, pleiotropic_mutation, binary_b_mutation, contribution_mutation,
        free_recombination, genetic_map, linkage,
-       wright_fisher, moran, viability_selection,
+       variance_control, environmental_variances, homozygosity, canalizer_values,
+       wright_fisher, moran, viability_selection, sib_mating, selfing,
+       found_lines, line_variances, line_summary,
        evomod_model, drift, stabilizing, directional, fluctuating, evolve,
        trait_means, variances, mean_fitness, g_matrices, p_matrices, genomes,
        genotypic_values, genotypic_value, local_effects, g_decomposition, shuffle_genomes,

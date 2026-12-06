@@ -343,4 +343,368 @@ end
     @test size(mutational_covariance(pop; n = 200).M) == (2, 2)
 end
 
+# ported from evomod2's test-variance-control.R
+@testset "variance control" begin
+    # value of the variance-control loci, computed directly from the genomes
+    naive_m(g, loci, k, h) = reduce(hcat, [begin
+        e = g[1:k, (size(g, 2) - 2 * loci + 1):end, i]
+        m = zeros(k)
+        for l in 1:loci
+            a1, a2 = e[:, 2l - 1], e[:, 2l]
+            m .+= 2 .* ((1 - h) .* min.(a1, a2) .+ h .* max.(a1, a2))
+        end
+        m
+    end for i in 1:size(g, 3)])
+
+    # arguments
+    @test_throws ArgumentError variance_control(0; rate = 0.1, sd = 0.1)
+    @test_throws ArgumentError variance_control(3; rate = 2, sd = 0.1)
+    @test_throws ArgumentError variance_control(3; rate = 0.1, sd = -1)
+    @test_throws ArgumentError variance_control(3; rate = 0.1, sd = 0.1, dominance = 1.5)
+    @test_throws ArgumentError variance_control(3; scale = :log, rate = 0.1, sd = 0.1)
+    @test_throws ArgumentError evomod_model(additive(5, 2), mutation(0.01, 0.1); environment = (a = 1,))
+    # per_trait needs one genome row per trait; contribution_matrix() has one
+    @test_throws ArgumentError evomod_model(contribution_matrix(2), contribution_mutation(0.01, 0.01, 0.1);
+                                            environment = variance_control(2; rate = 0.1, sd = 0.1, per_trait = true))
+    @test occursin("variance control: 3 loci",
+                   sprint(show, evomod_model(additive(5, 2), mutation(0.01, 0.1);
+                                             environment = variance_control(3; rate = 0.1, sd = 0.1))))
+
+    # the scale of the environmental effect
+    for scale in (:exponential, :linear, :quadratic), per_trait in (false, true), h in (0, 0.25, 0.5, 1)
+        vc = variance_control(3; scale, per_trait, dominance = h, rate = 0.2, sd = 0.3, init_sd = 0.4)
+        model = evomod_model(additive(4, 2), mutation(0.05, 0.1); env_sd = 1, init_sd = 0.1, environment = vc)
+        pop = evolve(model, drift(3); n = 25, seed = 7)
+        k = per_trait ? 2 : 1
+        g = genomes(pop)
+        m = naive_m(g, 3, k, h)
+        cv = canalizer_values(pop)
+        @test cv.m ≈ m
+        sc = scale == :exponential ? exp.(m ./ 2) : scale == :linear ? sqrt.(max.(1 .+ m, 0)) : max.(1 .+ m, 0)
+        per_trait || (sc = vcat(sc, sc))
+        @test cv.scale ≈ sc
+        # rows of the variance-control alleles past k stay zero
+        k < size(g, 1) && @test all(g[(k + 1):end, 9:14, :] .== 0)
+    end
+
+    # recorded Ve is the population mean of env_sd^2 s^2
+    vc = variance_control(4; per_trait = true, rate = 0.1, sd = 0.2, init_sd = 0.3, dominance = 0.3)
+    model = evomod_model(additive(5, 2), mutation(0.01, 0.1); env_sd = 1.5, init_sd = 0.1, environment = vc)
+    pop = evolve(model, stabilizing(6; omega = 5); n = 50, record_every = 3, seed = 2)
+    r = pop.records
+    cv = canalizer_values(pop)
+    @test r.mean_ve[end] ≈ 1.5^2 .* vec(mean(cv.scale .^ 2, dims = 2))
+    @test r.mean_m[end] ≈ vec(mean(cv.m, dims = 2))
+    @test r.var_m[end] ≈ vec(var(cv.m, dims = 2))
+    ve = environmental_variances(pop)
+    @test names(ve) == ["generation", "trait", "Ve", "P", "m_mean", "m_var"]
+    @test size(ve, 1) == 2 * length(r.generation)
+    @test ve.m_mean[(end - 1):end] ≈ r.mean_m[end]
+    # without variance control: Ve = env_sd^2, and no m columns
+    plain = evolve(evomod_model(additive(5, 2), mutation(0.01, 0.1); env_sd = 1.5), drift(2); n = 20, seed = 2)
+    pv = environmental_variances(plain)
+    @test names(pv) == ["generation", "trait", "Ve", "P"] && all(pv.Ve .≈ 2.25)
+    @test_throws ArgumentError canalizer_values(plain)
+    @test all(isnan, homozygosity(plain).variance_loci)
+
+    # a population of one genotype has phenotypic variance env_sd^2 s^2
+    loci = 2
+    model = evomod_model(additive(3, 1), mutation(0.0, 0.1); env_sd = 0.8,
+                         environment = variance_control(loci; rate = 0, sd = 0.1))
+    n = 20000
+    initial = zeros(1, 2 * (3 + loci), n)
+    initial[1, 7:10, :] .= 0.3                     # m = 2 * loci * 0.3 = 1.2
+    pop = evolve(model, drift(1); n = n, seed = 3, initial = initial)
+    expected = 0.8^2 * exp(1.2)
+    @test all(v -> v ≈ [expected], pop.records.mean_ve)
+    @test all(P -> isapprox(P[1, 1], expected; rtol = 0.05), pop.records.P)
+    @test all(G -> G[1, 1] == 0, pop.records.G)
+    @test homozygosity(pop).trait_loci == [1.0, 1.0] && homozygosity(pop).variance_loci == [1.0, 1.0]
+    @test_throws ArgumentError evolve(model, drift(1); n = n, initial = zeros(1, 6, n))
+
+    # trait statistics use only the architecture's loci
+    vc = variance_control(3; rate = 0.1, sd = 0.2, init_sd = 0.5)
+    arch = additive(6, 2)
+    model = evomod_model(arch, mutation(0.02, 0.1); env_sd = 1, init_sd = 0.2, environment = vc)
+    pop = evolve(model, stabilizing(5; omega = 5); n = 40, seed = 4)
+    g = genomes(pop)
+    @test size(g) == (2, 2 * 9, 40)
+    @test genotypic_values(pop) ≈ pop.x
+    @test genotypic_values(arch, g[:, 1:12, :]) ≈ pop.x
+    @test local_effects(pop) ≈ local_effects(arch, g[:, 1:12, 1])
+    @test mutational_covariance(pop; n = 100).expected_mutations ≈ 0.02 * 12
+    @test size(additive_covariance(pop).additive) == (2, 2)
+    @test size(g_decomposition(pop).genic) == (2, 2)
+    @test g_matrices(pop; component = :genic)[5] ≈ g_decomposition(pop).genic
+    Random.seed!(40)
+    @test size(g_decomposition(pop; method = :shuffle).genic) == (2, 2)
+    # alleles with distinct values: no homozygotes at the start
+    @test homozygosity(pop).trait_loci[1] == 0 && homozygosity(pop).variance_loci[1] == 0
+
+    # variance-control loci recombine and can be placed on a map
+    vc = variance_control(2; rate = 0.1, sd = 0.2, init_sd = 0.5)
+    model = evomod_model(additive(4, 1), mutation(0.02, 0.1); env_sd = 1, init_sd = 0.2,
+                         environment = vc, recombination = genetic_map(2, 0.5))
+    @test length(model.recombination.rates) == 4 + 2 - 1
+    @test_throws ArgumentError evomod_model(additive(4, 1), mutation(0.02, 0.1); environment = vc,
+                                            recombination = linkage(fill(0.5, 3)))
+    pop = evolve(model, drift(3); n = 20, seed = 5)
+    @test size(genomes(pop)) == (1, 12, 20)
+    # with complete linkage the trait and variance-control alleles travel together
+    tight = evomod_model(additive(1, 1), mutation(0.0, 0.1); init_sd = 1, recombination = linkage([0.0]),
+                         environment = variance_control(1; rate = 0, sd = 0.1, init_sd = 1))
+    start = evolve(tight, drift(0); n = 30, seed = 50)
+    pairs0 = Set((start.genomes[1, a, i], start.genomes[1, a + 2, i]) for a in 1:2, i in 1:30)
+    after = evolve(tight, drift(5); n = 30, seed = 50)
+    @test all(in(pairs0), ((after.genomes[1, a, i], after.genomes[1, a + 2, i]) for a in 1:2, i in 1:30))
+
+    # selection on the phenotype lowers the environmental variance
+    vc = variance_control(10; rate = 0.01, sd = 0.1, init_sd = 0.3)
+    model = evomod_model(additive(10, 1), mutation(0.01, 0.05); env_sd = 1, environment = vc)
+    for lc in (wright_fisher(), moran(), viability_selection())
+        ml = evomod_model(additive(10, 1), mutation(0.01, 0.05); env_sd = 1, environment = vc, life_cycle = lc)
+        sel = evolve(ml, stabilizing(40; omega = 1); n = 500, seed = 6)
+        neutral = evolve(ml, drift(40); n = 500, seed = 6)
+        m_sel = environmental_variances(sel).m_mean
+        m_neu = environmental_variances(neutral).m_mean
+        @test m_sel[1] ≈ m_neu[1]
+        # neutral drift of the mean of m has sd of about 0.3 (0.6 for Moran) here
+        @test m_sel[end] < m_sel[1] - 2.5
+        @test abs(m_neu[end] - m_neu[1]) < 2
+    end
+
+    # environmental variance mutates as specified: with persistence 0 a mutated
+    # allele is redrawn from Normal(0, sd^2); with rate 1 about 1 - 1/e of the
+    # alleles mutate every generation, so after 10 generations nearly all are redrawn
+    vc = variance_control(50; rate = 1, sd = 0.2, persistence = 0)
+    model = evomod_model(additive(2, 1), mutation(0.0, 0.1); env_sd = 1, environment = vc)
+    pop = evolve(model, drift(10); n = 200, seed = 8)
+    @test std(genomes(pop)[1, 5:104, :]) ≈ 0.2 rtol = 0.05
+
+    # with a developmental architecture
+    model = evomod_model(developmental(u -> u[1] * u[2], [1.0, 2.0]), mutation(0.01, 0.05); env_sd = 0.5,
+                         environment = variance_control(3; rate = 0.05, sd = 0.2, init_sd = 0.2))
+    pop = evolve(model, landscape(20, z -> exp(-(z[1] - 2)^2 / 2)); n = 100, seed = 9)
+    @test size(genomes(pop)) == (1, 2 * 5, 100)
+    @test size(locus_values(pop)) == (2, 100)
+    @test pop.x[1, :] ≈ locus_values(pop)[1, :] .* locus_values(pop)[2, :]
+    @test size(canalizer_values(pop).m) == (1, 100)
+end
+
+# ported from evomod2's test-inbreeding.R
+@testset "inbreeding" begin
+    # Inbreeding coefficients for lines founded from unrelated individuals:
+    # generation 0 is the founders.
+    function F_sibs(t)
+        f = [0.0, 0.0]
+        for i in 2:t
+            push!(f, (1 + 2 * f[i] + f[i - 1]) / 4)
+        end
+        f[1:(t + 1)]
+    end
+    F_selfing(t) = 1 .- 0.5 .^ (0:t)
+    # A large base population whose alleles are all distinct (continuous
+    # effects, no mutation), so homozygosity measures identity by descent.
+    base_population(seed, env = nothing) =
+        evolve(evomod_model(additive(20, 1), mutation(0.0, 0.1); env_sd = 1, init_sd = 1, environment = env),
+               drift(1); n = 2000, seed = seed)
+    first_trait(d) = d[d.trait .== "trait1", :]
+
+    # arguments
+    @test_throws ArgumentError sib_mating(0)
+    @test_throws ArgumentError selfing(0)
+    model = evomod_model(additive(2, 1), mutation(0.01, 0.1); life_cycle = sib_mating())
+    @test_throws ArgumentError evolve(model, drift(2); n = 1)
+    @test evolve(model, drift(2); n = 2) isa Sim.Population
+    @test_throws ArgumentError evolve(evomod_model(additive(2, 1), mutation(0.01, 0.1);
+                                                   life_cycle = wright_fisher(selfing = false)), drift(2); n = 1)
+
+    # full-sib lines follow the full-sib inbreeding recursion
+    base = base_population(1)
+    lines = found_lines(base, 300, 2, drift(6); seed = 2)
+    s = line_summary(lines)
+    @test s.generation == base.generation .+ (0:6)
+    @test s.homozygosity_trait ≈ F_sibs(6) atol = 0.03
+    @test all(s.lines .== 300)
+
+    # bigger full-sib families inbreed in the same way
+    lines = found_lines(base_population(3), 100, 10, drift(5); seed = 4)
+    @test line_summary(lines).homozygosity_trait ≈ F_sibs(5) atol = 0.03
+
+    # selfed lines follow F_t = 1 - 2^-t
+    lines = found_lines(base_population(5), 300, 3, drift(5); life_cycle = selfing(), seed = 6)
+    @test line_summary(lines).homozygosity_trait ≈ F_selfing(5) atol = 0.03
+
+    # wright_fisher(selfing = false) never selfs: with two individuals and no
+    # selfing, every offspring is a full sib
+    base = base_population(7)
+    no_self = found_lines(base, 300, 2, drift(5); life_cycle = wright_fisher(selfing = false), seed = 8)
+    @test line_summary(no_self).homozygosity_trait ≈ F_sibs(5) atol = 0.03
+    with_self = found_lines(base, 300, 2, drift(5); life_cycle = wright_fisher(), seed = 8)
+    @test line_summary(with_self).homozygosity_trait[end] > F_sibs(5)[6] + 0.05
+
+    # several pairs or several selfing parents inbreed more slowly
+    base = base_population(13)
+    h(lc) = line_summary(found_lines(base, 100, 12, drift(5); life_cycle = lc, seed = 14)).homozygosity_trait[end]
+    @test h(sib_mating(3)) < h(sib_mating()) - 0.1
+    # with several selfing parents every individual is still selfed
+    @test h(selfing(4)) ≈ F_selfing(5)[end] atol = 0.03
+
+    # Inbreeding raises the mean environmental variance (convex scale): one
+    # additive locus, alleles iid N(0, v), exponential scale. An outbred
+    # individual has E[exp(a1 + a2)] = exp(v), an inbred one E[exp(2 a)] = exp(2 v),
+    # so with inbreeding coefficient F the mean Ve is (1 - F) e^v + F e^(2 v).
+    v = 0.25
+    env = variance_control(1; rate = 0, sd = 0, init_sd = sqrt(v))
+    lines = found_lines(base_population(9, env), 2000, 2, drift(4); life_cycle = selfing(), seed = 10)
+    s = line_summary(lines)
+    f = F_selfing(4)
+    @test s.Ve_within ≈ (1 .- f) .* exp(v) .+ f .* exp(2v) rtol = 0.03
+    @test s.homozygosity_variance ≈ f atol = 0.03
+
+    # On the linear scale only dominance makes inbreeding change the mean Ve.
+    # One locus, alleles iid N(0, v): m = (a1 + a2) + (2 h - 1) |a1 - a2|, and
+    # E|a1 - a2| = 2 sqrt(v / pi) for two different alleles, 0 for two copies of one.
+    v = 0.02
+    function mean_ve(scale, hd, seed)
+        env = variance_control(1; scale, dominance = hd, rate = 0, sd = 0, init_sd = sqrt(v))
+        line_summary(found_lines(base_population(seed, env), 2000, 2, drift(4);
+                                 life_cycle = selfing(), seed = seed + 1)).Ve_within
+    end
+    @test mean_ve(:linear, 0.5, 12) ≈ ones(5) rtol = 0.02
+    @test mean_ve(:linear, 0.2, 14) ≈ 1 .+ (2 * 0.2 - 1) * 2 * sqrt(v / pi) .* (1 .- f) rtol = 0.02
+    @test mean_ve(:quadratic, 0.5, 16) ≈ 1 .+ 2 * v .* (1 .+ f) rtol = 0.03
+
+    # found_lines() keeps founders, generations and reproducibility
+    base = base_population(11, variance_control(2; rate = 0.01, sd = 0.1, init_sd = 0.3))
+    @test_throws ArgumentError found_lines(base, 2, 5000, drift(2))
+    @test_throws ArgumentError found_lines(base, 2, 3, drift(2); life_cycle = viability_selection())
+    lines = found_lines(base, 4, 6, drift(3); seed = 12)
+    @test occursin("4 lines of 6 individuals", sprint(show, lines))
+    first = lines.lines[1]
+    @test first.n == 6
+    @test first.generation == base.generation + 3
+    @test first.records.generation == base.generation .+ (0:3)
+    @test first.model.life_cycle == sib_mating()
+    @test base.model.life_cycle == wright_fisher() && base.n == 2000     # the base is untouched
+    # founders keep the genomes and phenotypes they had in the base
+    f0 = found_lines(base, 2, 5, drift(0); seed = 17).lines[1]
+    idx = [findfirst(j -> base.genomes[:, :, j] == f0.genomes[:, :, i], 1:base.n) for i in 1:5]
+    @test all(!isnothing, idx) && allunique(idx)
+    @test f0.z == base.z[:, idx] && f0.x == base.x[:, idx]
+    @test f0.records.mean_z[1] ≈ vec(mean(base.z[:, idx], dims = 2))
+    again = found_lines(base, 4, 6, drift(3); seed = 12)
+    @test all(a.genomes == b.genomes for (a, b) in zip(lines.lines, again.lines))
+    threaded = found_lines(base, 4, 6, drift(3); seed = 12, threads = true)
+    @test all(a.genomes == b.genomes for (a, b) in zip(lines.lines, threaded.lines))
+    lv = line_variances(lines)
+    @test size(lv, 1) == 4 * 4
+    @test all(in(names(lv)), ["line", "Ve", "m_mean", "homozygosity_variance"])
+    # lines continue with selection too, and with two traits
+    m2 = evomod_model(additive(10, 2), mutation(0.01, 0.1); env_sd = 0.5, init_sd = 0.3)
+    b2 = evolve(m2, stabilizing(10; omega = 5); n = 100, seed = 15)
+    l2 = found_lines(b2, 5, 8, [stabilizing(3; omega = 5), drift(2)]; life_cycle = sib_mating(2), record_every = 5, seed = 16)
+    s2 = line_summary(l2)
+    @test s2.generation == [10, 10, 15, 15] && s2.trait == ["trait1", "trait2", "trait1", "trait2"]
+    @test all(isfinite, s2.among)
+end
+
+# ported from evomod2's test-pleiotropic-mutation.R
+@testset "pleiotropic vector mutation" begin
+    pv(; rs = 0.0, ss = 0.3, rd = 0.0, sd = 0.2) = pleiotropic_mutation(rs, ss, rd, sd)
+    unit(m) = m ./ sqrt.(sum(abs2, m, dims = 1))
+    mutated(a, spec) = (b = copy(a); mutate!(spec, b); b)
+    hits(a, b) = vec(sum(abs, b .- a, dims = 1)) .> 0
+
+    # size mutations keep the direction and direction mutations keep the size
+    Random.seed!(1)
+    a = randn(4, 200)
+    s = mutated(a, pv(rs = 1))
+    @test mean(hits(a, s)) > 0.5
+    @test abs.(vec(sum(unit(s) .* unit(a), dims = 1))) ≈ ones(200)
+    d = mutated(a, pv(rd = 1))
+    @test mean(hits(a, d)) > 0.5
+    @test sqrt.(sum(abs2, d, dims = 1)) ≈ sqrt.(sum(abs2, a, dims = 1))
+
+    # small direction mutations turn the vector by a small angle (a low rate,
+    # so almost no allele is hit twice): the angle is about sd * chi(traits - 1)
+    Random.seed!(2)
+    a = randn(4, 50000)
+    d = mutated(a, pv(rd = 0.02, sd = 0.05))
+    hit = hits(a, d)
+    angle = acos.(min.(1, vec(sum(unit(d[:, hit]) .* unit(a[:, hit]), dims = 1))))
+    @test mean(angle) ≈ 0.05 * sqrt(2) * 1 / (sqrt(pi) / 2) rtol = 0.03     # mean of chi(3)
+    @test sqrt(mean(abs2, angle)) ≈ 0.05 * sqrt(3) rtol = 0.03
+
+    # an allele with no effect gets a uniform direction from a size mutation
+    Random.seed!(3)
+    a = zeros(3, 100000)
+    s = mutated(a, pv(rs = 0.02, ss = 0.5))
+    hit = hits(a, s)
+    @test sum(hit) > 1000
+    @test mean(sum(abs2, s[:, hit], dims = 1)) ≈ 0.25 rtol = 0.05
+    u = unit(s[:, hit])
+    @test vec(mean(u, dims = 2)) ≈ zeros(3) atol = 0.05
+    @test u * u' ./ size(u, 2) ≈ Matrix(I, 3, 3) ./ 3 atol = 0.05
+    @test mutated(a, pv(rd = 1)) == a            # direction mutations leave it at zero
+
+    # mutation counts follow the two rates: Binomial(alleles, rate) events at
+    # alleles drawn with replacement, so P(an allele is hit) is about 1 - exp(-rate)
+    Random.seed!(4)
+    a = randn(2, 20000)
+    @test mean(hits(a, mutated(a, pv(rs = 0.1)))) ≈ 1 - exp(-0.1) rtol = 0.05
+    @test mean(hits(a, mutated(a, pv(rd = 0.05)))) ≈ 1 - exp(-0.05) rtol = 0.05
+    @test S.expected_mutations(pv(rs = 0.1, rd = 0.05), a[:, 1:10]) ≈ 1.5
+
+    # single mutations have the expected covariance: every allele is (1, 0), so
+    # size mutations move along trait 1, small direction mutations along trait 2
+    m = evomod_model(additive(5, 2), pv(rs = 1e-3, ss = 0.2, rd = 1e-3, sd = 0.02))
+    init = repeat([1.0, 0.0], 1, 10, 30)
+    pop = evolve(m, drift(1); n = 30, initial = init, seed = 5)
+    Random.seed!(6)
+    mc = mutational_covariance(pop; n = 40000)
+    @test mc.expected_mutations ≈ 2e-3 * 10
+    @test mc.per_mutation[1, 1] ≈ 0.5 * 0.04 rtol = 0.05
+    @test mc.per_mutation[2, 2] ≈ 0.5 * 0.02^2 rtol = 0.05
+    @test abs(mc.per_mutation[1, 2]) < 1e-4
+
+    # without direction mutations every allele keeps an initial direction
+    m = evomod_model(additive(6, 3), pv(rs = 0.01, ss = 0.2); env_sd = 1)
+    Random.seed!(7)
+    init = randn(3, 12, 60)
+    pop = evolve(m, stabilizing(200; omega = 5); n = 60, initial = init, seed = 7)
+    g = genomes(pop)
+    for l in 1:6
+        start = unit(reshape(init[:, (2l - 1):(2l), :], 3, :))
+        now = unit(reshape(g[:, (2l - 1):(2l), :], 3, :))
+        @test vec(maximum(abs.(now' * start), dims = 2)) ≈ ones(size(now, 2))
+    end
+    # and with direction mutations they drift away
+    m2 = evomod_model(additive(6, 3), pv(rs = 0.01, ss = 0.2, rd = 0.01, sd = 0.3); env_sd = 1)
+    g2 = genomes(evolve(m2, stabilizing(200; omega = 5); n = 60, initial = init, seed = 7))
+    start, now = unit(reshape(init[:, 1:2, :], 3, :)), unit(reshape(g2[:, 1:2, :], 3, :))
+    @test minimum(maximum(abs.(now' * start), dims = 2)) < 0.999
+
+    # evolve runs and is reproducible, also with a multilinear architecture
+    m = evomod_model(additive(10, 4), pv(rs = 1e-3, ss = 0.3, rd = 1e-4, sd = 0.3); init_sd = 0.1, env_sd = 1)
+    @test occursin("pleiotropic vector", sprint(show, m))
+    a = evolve(m, [drift(20), stabilizing(20; omega = 5)]; n = 50, seed = 8)
+    b = evolve(m, [drift(20), stabilizing(20; omega = 5)]; n = 50, seed = 8)
+    @test genomes(a) == genomes(b)
+    G = g_matrices(a)[40]
+    @test size(G) == (4, 4) && all(diag(G) .> 0)
+    ml = evomod_model(multilinear(5, 2, random_epsilon(2; sd = 0.2)), pv(rs = 0.01, rd = 0.01); init_sd = 0.1)
+    @test evolve(ml, stabilizing(5; omega = 5); n = 20, seed = 9) isa Sim.Population
+
+    # inputs are checked
+    @test_throws ArgumentError pleiotropic_mutation(-1, 0.1, 0, 0.1)
+    @test_throws ArgumentError pleiotropic_mutation(0.1, -0.1, 0, 0.1)
+    @test pleiotropic_mutation(rate_size = 0.1, sd_size = 0.2, rate_direction = 0.0, sd_direction = 0.1) ==
+          pleiotropic_mutation(0.1, 0.2, 0.0, 0.1)
+    @test_throws ArgumentError evomod_model(binary_b(5, 2), pv())
+    @test_throws ArgumentError evomod_model(contribution_matrix(2), pv())
+    @test_throws ArgumentError evomod_model(developmental(u -> u[1], [1.0]), pv())
+    @test_throws ArgumentError evomod_model(additive(5, 2), binary_b_mutation(0.1, 0.1, 0.1))
+end
+
 end

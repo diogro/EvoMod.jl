@@ -32,11 +32,13 @@ This package is used to prototype models and to cross-check the R package
 |---|---|
 | Architectures | `additive`, `multilinear` (with `random_epsilon` or `pairwise_epsilon`), `binary_b`, `contribution_matrix` |
 | Development as a function (Julia only) | `developmental(develop, start)`: the genotypic value is any function of the locus values |
-| Mutation | `mutation`, `hoc_mutation`, `binary_b_mutation`, `contribution_mutation` (`persistence` keyword) |
+| Mutation | `mutation`, `hoc_mutation`, `binary_b_mutation`, `contribution_mutation` (`persistence` keyword); `pleiotropic_mutation` (size and direction of effect vectors mutate at separate rates) |
 | Recombination | `free_recombination`, `genetic_map`, `linkage` |
-| Life cycles | `wright_fisher`, `moran`, `viability_selection` |
+| Life cycles | `wright_fisher` (`selfing = false` forbids selfing), `moran`, `viability_selection`, `sib_mating`, `selfing` |
+| Inbred lines | `found_lines`, `line_variances`, `line_summary` |
+| Environment | `variance_control`: loci that set each individual's environmental variance (exponential, linear or quadratic scale, dominance, per trait or shared) |
 | Regimes | `drift`, `stabilizing`, `directional`, `fluctuating`; `landscape(generations, fitness)` for any fitness function (Julia only) |
-| Results | `trait_means`, `variances`, `g_matrices` (`component = :genic` / `:ld`), `p_matrices`, `mean_fitness`, `genomes`; for `developmental`: `locus_values`, `locus_means`, `locus_covariances`, `development_failures` |
+| Results | `trait_means`, `variances`, `g_matrices` (`component = :genic` / `:ld`), `p_matrices`, `mean_fitness`, `genomes`; for `developmental`: `locus_values`, `locus_means`, `locus_covariances`, `development_failures`; `environmental_variances`, `homozygosity`, `canalizer_values` |
 | Analysis | `g_decomposition` (`method = :shuffle`), `shuffle_genomes`, `additive_covariance`, `mutational_covariance`, `genotypic_values`, `local_effects`, `avg_corr`, `autonomy`, `mean_autonomy`, `eigen_variance` |
 
 ```julia
@@ -55,6 +57,51 @@ and recorded matrices are `Dict`s keyed by generation. Random numbers come
 from Julia's generator, so results agree with evomod2 in distribution, not
 number for number; `validation/cross_check_sim.R` in evomod2 compares the
 two.
+
+### Genetic control of the environmental variance
+
+`variance_control` adds loci whose genotype sets the environmental variance
+of each individual, as in evomod2, to study the evolution of environmental
+canalization. The phenotype is `z = x + env_sd * s(m) .* e`, where `m` is the
+value of these loci and `s` is one of three scales (`:exponential`, `:linear`,
+`:quadratic`). `dominance` below 0.5 makes alleles that raise the variance
+partially recessive.
+
+```julia
+julia> vc = variance_control(10; rate = 0.01, sd = 0.1, init_sd = 0.3)
+julia> model = evomod_model(additive(10, 1), mutation(0.01, 0.05); env_sd = 1, environment = vc)
+julia> pop = evolve(model, stabilizing(40; omega = 1); n = 500, seed = 6)
+julia> environmental_variances(pop)     # Ve, P and the mean and variance of m, by generation
+julia> canalizer_values(pop)            # m and the scale s of every individual
+julia> homozygosity(pop)                # fraction of loci with two identical alleles
+```
+
+The variance-control alleles are the last `2 * loci` columns of the genomes.
+They recombine with the other loci and can be placed on a map. Replicate runs
+agree with evomod2 0.3.1 in distribution for the three scales and the three
+life cycles.
+
+### Inbred lines
+
+`found_lines` samples founders from a population and runs each set through a
+new life cycle, usually `sib_mating()` (full sibs) or `selfing()`, as in
+experiments that compare inbred lines with an outbred base population.
+`line_summary` gives, per generation, the mean within-line variances
+(`P_within`, `G_within`, `Ve_within`), the variance among line means and the
+mean homozygosity. With continuous allelic effects two alleles are identical
+only by descent, so homozygosity tracks the inbreeding coefficient when the
+base population has distinct alleles (`init_sd > 0`).
+
+```julia
+julia> model = evomod_model(additive(10, 1), mutation(0.01, 0.1); env_sd = 1, init_sd = 0.3,
+                            environment = variance_control(5; rate = 0.01, sd = 0.1, init_sd = 0.3, dominance = 0.2))
+julia> base = evolve(model, stabilizing(50; omega = 5); n = 200, seed = 1)
+julia> lines = found_lines(base, 20, 10, drift(10); seed = 2)             # 20 full-sib lines of 10
+julia> line_summary(lines)
+julia> found_lines(base, 20, 10, drift(10); life_cycle = selfing(), seed = 2)
+```
+
+Every line has its own seed, so results do not depend on `threads = true`.
 
 ### Development as any function
 

@@ -412,6 +412,14 @@ struct GaussianMutation <: Mutation
     persistence::Float64
 end
 
+"Pleiotropic vector mutation: the size and the direction of an allele's effect vector mutate separately."
+struct PleiotropicVectorMutation <: Mutation
+    rate_size::Float64
+    sd_size::Float64
+    rate_direction::Float64
+    sd_direction::Float64
+end
+
 "Binary B mutation: `y` mutates at `rate`, entries of `B` at `rate_b` (flip, or random value)."
 struct BinaryBMutation <: Mutation
     rate::Float64
@@ -463,6 +471,47 @@ mutation(rate, cov; persistence = 1.0) = (check_rate(rate); check_persistence(pe
     (rate = float(rate), cov = cov, persistence = float(persistence), type = :gaussian))
 hoc_mutation(rate, cov) = mutation(rate, cov; persistence = 0.0)
 
+"""
+    pleiotropic_mutation(rate_size, sd_size, rate_direction, sd_direction)
+    pleiotropic_mutation(; rate_size, sd_size, rate_direction, sd_direction)
+
+A mutation model for `additive` and `multilinear` architectures, as in
+evomod2, in which the size and the direction of an allele's effect vector
+mutate separately, so the pattern of pleiotropy of an allele can change more
+slowly than the size of its effect (Draghi & Wagner 2008). Write an allele's
+effect as `e = r * u`, with `u` a unit vector.
+
+- A size mutation (probability `rate_size` per allele per generation) adds
+  `Normal(0, sd_size)` to `r`, keeping the direction (if `r` changes sign,
+  the vector reverses).
+- A direction mutation (probability `rate_direction`) replaces `u` by
+  `normalise(u + delta)`, with `delta ~ Normal(0, sd_direction^2 I)`, keeping
+  the size. For small `sd_direction` the root mean square angle turned is
+  about `sd_direction * sqrt(traits - 1)` radians.
+
+An allele with no effect (the reference allele when `init_sd = 0`) has no
+direction: a size mutation gives it a direction drawn uniformly on the
+sphere, and a direction mutation leaves it unchanged. Start populations with
+`init_sd > 0` to give every allele a direction.
+
+With `rate_direction = 0` every allele keeps its direction for ever (up to
+sign), so selection can only sort existing directions; a large
+`sd_direction` makes every direction mutation a fresh, uniform direction.
+
+    # direction changes ten times more slowly than size
+    evomod_model(additive(50, 4), pleiotropic_mutation(1e-4, sqrt(0.1), 1e-5, sqrt(0.1));
+                 init_sd = 0.1, env_sd = 1)
+"""
+function pleiotropic_mutation(rate_size, sd_size, rate_direction, sd_direction)
+    (0 <= rate_size <= 1 && 0 <= rate_direction <= 1) ||
+        throw(ArgumentError("rate_size and rate_direction must be probabilities"))
+    (sd_size >= 0 && sd_direction >= 0) ||
+        throw(ArgumentError("sd_size and sd_direction must be non-negative numbers"))
+    PleiotropicVectorMutation(rate_size, sd_size, rate_direction, sd_direction)
+end
+pleiotropic_mutation(; rate_size, sd_size, rate_direction, sd_direction) =
+    pleiotropic_mutation(rate_size, sd_size, rate_direction, sd_direction)
+
 function binary_b_mutation(rate, sd, rate_b; b_mutation = :flip, persistence = 1.0)
     check_rate(rate); check_rate(rate_b); check_persistence(persistence)
     b_mutation in (:flip, :random) || throw(ArgumentError("b_mutation must be :flip or :random"))
@@ -479,8 +528,10 @@ end
 function make_mutation(a::Architecture, spec)
     a isa BinaryB && throw(ArgumentError("the binary_b architecture needs binary_b_mutation()"))
     a isa ContributionMatrix && throw(ArgumentError("the contribution_matrix architecture needs contribution_mutation()"))
+    spec isa PleiotropicVectorMutation && return spec
     (spec isa NamedTuple && spec.type == :gaussian) ||
-        throw(ArgumentError("additive and multilinear architectures need mutation() or hoc_mutation()"))
+        throw(ArgumentError("additive and multilinear architectures need mutation(), hoc_mutation() " *
+                            "or pleiotropic_mutation()"))
     p = a.traits
     cov = spec.cov isa Number ? spec.cov^2 * Matrix{Float64}(I, p, p) : Matrix{Float64}(spec.cov)
     size(cov) == (p, p) && issymmetric(cov) || throw(ArgumentError("mutational cov must be a symmetric $p x $p matrix"))
@@ -534,6 +585,38 @@ function mutate!(m::ScalarMutation, g::AbstractMatrix)
 end
 mutate_one!(m::ScalarMutation, g::AbstractMatrix) = mutate_allele!(m, g, rand(1:size(g, 2)))
 expected_mutations(m::ScalarMutation, g::AbstractMatrix) = m.rate * size(g, 2)
+
+function size_event!(m::PleiotropicVectorMutation, g, a)
+    e = view(g, :, a)
+    r = norm(e)
+    u = r > 0 ? e ./ r : normalize(randn(size(g, 1)))
+    e .= u .* (r + m.sd_size * randn())
+end
+function direction_event!(m::PleiotropicVectorMutation, g, a)
+    e = view(g, :, a)
+    r = norm(e)
+    r == 0 && return
+    v = e ./ r .+ m.sd_direction .* randn(size(g, 1))
+    nv = norm(v)
+    nv == 0 && return
+    e .= v .* (r / nv)
+end
+function mutate!(m::PleiotropicVectorMutation, g::AbstractMatrix)
+    na = size(g, 2)
+    for _ in 1:randbinom(na, m.rate_size)
+        size_event!(m, g, rand(1:na))
+    end
+    for _ in 1:randbinom(na, m.rate_direction)
+        direction_event!(m, g, rand(1:na))
+    end
+end
+function mutate_one!(m::PleiotropicVectorMutation, g::AbstractMatrix)
+    a = rand(1:size(g, 2))
+    rand() * (m.rate_size + m.rate_direction) < m.rate_size ? size_event!(m, g, a) :
+                                                               direction_event!(m, g, a)
+end
+expected_mutations(m::PleiotropicVectorMutation, g::AbstractMatrix) =
+    (m.rate_size + m.rate_direction) * size(g, 2)
 
 function flip_b!(m::BinaryBMutation, g, pos)
     p = size(g, 1) - 1
@@ -651,3 +734,131 @@ function gamete!(r::LinkageMap, parent, kid, slot)
 end
 
 offspring!(r::LinkageMap, sire, dame, kid) = (gamete!(r, sire, kid, 0); gamete!(r, dame, kid, 1); kid)
+
+# ---- Environmental variance ---------------------------------------------------------
+
+"""
+Loci that control the environmental variance (see `variance_control`). Their
+alleles are the genome columns after the architecture's `2 * loci` columns;
+each allele uses the first `k` rows (1, or one per trait) and leaves the
+others at zero.
+"""
+struct VarianceControl
+    loci::Int
+    scale::Symbol                  # :exponential, :linear or :quadratic
+    per_trait::Bool
+    k::Int                         # rows used: traits if per_trait, else 1
+    dominance::Float64
+    rate::Float64
+    sd::Float64
+    persistence::Float64
+    init_sd::Float64
+end
+
+"""
+    variance_control(loci; scale = :exponential, per_trait = false, dominance = 0.5,
+                     rate, sd, persistence = 1, init_sd = 0)
+
+Loci whose genotype sets the environmental variance of an individual, as in
+evomod2: models of the genetic control of environmental variance (Hill &
+Mulder 2010) and of the evolution of environmental canalization (Wagner,
+Booth & Bagheri-Chaichian 1997). Pass the result to `evomod_model` as
+`environment`. The phenotype becomes `z = x + env_sd * s(m) .* e`, with
+`e ~ Normal(0, I)`, where `m` is the value of the variance-control loci and
+`s` is applied trait by trait:
+
+- `scale = :exponential`: `s = exp(m / 2)`, so the environmental variance is
+  `env_sd^2 * exp(m)`. Convex in `m`, so inbreeding raises the mean
+  environmental variance even without dominance.
+- `scale = :linear`: `s = sqrt(max(0, 1 + m))`, so the environmental variance
+  is `env_sd^2 * max(0, 1 + m)`. Linear in `m` (while `m > -1`), so only
+  dominance makes inbreeding change the mean environmental variance.
+- `scale = :quadratic`: `s = max(0, 1 + m)`, so the environmental variance is
+  `env_sd^2 * max(0, 1 + m)^2`. Convex in `m`.
+
+Each locus has two alleles with values `a1`, `a2`; it contributes
+`2 * ((1 - h) * min(a1, a2) + h * max(a1, a2))` to `m`, with `h = dominance`
+(componentwise when `per_trait`). With `h = 0.5` this is `a1 + a2`
+(additive). With `h < 0.5` alleles that raise the environmental variance are
+partially recessive, so inbreeding raises it.
+
+Each allele mutates with probability `rate` per generation; a mutation
+replaces its value `a` by `persistence * a + Normal(0, sd)` (per trait when
+`per_trait`). `init_sd` is the standard deviation of allele values in a new
+population. With `per_trait = true` there is one value of `m` per trait;
+otherwise one value scales every trait.
+
+In the genomes (`genomes(pop)`) the variance-control loci come after the
+architecture's loci: the last `2 * loci` columns. Each allele uses the first
+row (or the first `traits` rows when `per_trait`); the other rows stay zero.
+Under a genetic map they are placed after the architecture's loci; `linkage`
+can place them anywhere. The architecture, its mutation model,
+`genotypic_values`, `g_decomposition`, `additive_covariance` and
+`mutational_covariance` only use the architecture's loci.
+
+    model = evomod_model(additive(20, 2), mutation(0.005, 0.1); env_sd = 1,
+                         environment = variance_control(5; rate = 0.005, sd = 0.2, dominance = 0.25))
+    pop = evolve(model, stabilizing(50; omega = 5); n = 100, seed = 1)
+    environmental_variances(pop)
+"""
+function variance_control(loci::Integer; scale::Symbol = :exponential, per_trait::Bool = false,
+                          dominance::Real = 0.5, rate::Real, sd::Real, persistence::Real = 1.0,
+                          init_sd::Real = 0.0)
+    loci >= 1 || throw(ArgumentError("loci must be a positive whole number"))
+    scale in (:exponential, :linear, :quadratic) ||
+        throw(ArgumentError("scale must be :exponential, :linear or :quadratic"))
+    0 <= dominance <= 1 || throw(ArgumentError("dominance must be a number between 0 and 1"))
+    check_rate(rate)
+    (sd >= 0 && init_sd >= 0) || throw(ArgumentError("sd and init_sd must be non-negative numbers"))
+    check_persistence(persistence)
+    # k is set by evomod_model, which knows the number of traits
+    VarianceControl(loci, scale, per_trait, 0, dominance, rate, sd, persistence, init_sd)
+end
+
+# the component of a model with `traits` traits and genomes of `rows` rows
+function make_environment(e::VarianceControl, traits::Integer, rows::Integer, arch_name)
+    k = e.per_trait ? traits : 1
+    k <= rows || throw(ArgumentError("per_trait = true needs genomes with at least one row per " *
+                                     "trait; the $arch_name architecture has $rows"))
+    VarianceControl(e.loci, e.scale, e.per_trait, k, e.dominance, e.rate, e.sd, e.persistence, e.init_sd)
+end
+make_environment(::Nothing, traits, rows, arch_name) = nothing
+make_environment(e, traits, rows, arch_name) =
+    throw(ArgumentError("environment must be nothing or created with variance_control()"))
+
+"Value `m` (length `k`) of the variance-control loci, from their allele columns."
+function control_value(e::VarianceControl, env_alleles::AbstractMatrix)
+    m = zeros(e.k)
+    h = e.dominance
+    for l in 1:(size(env_alleles, 2) ÷ 2), r in 1:e.k
+        a1, a2 = env_alleles[r, 2l - 1], env_alleles[r, 2l]
+        m[r] += h == 0.5 ? a1 + a2 : 2 * ((1 - h) * min(a1, a2) + h * max(a1, a2))
+    end
+    m
+end
+
+"Scale of the environmental effect on each of `traits` traits."
+function control_scale(e::VarianceControl, env_alleles::AbstractMatrix, traits::Integer)
+    m = control_value(e, env_alleles)
+    s = e.scale == :exponential ? exp.(m ./ 2) :
+        e.scale == :linear ? sqrt.(max.(1 .+ m, 0.0)) : max.(1 .+ m, 0.0)
+    e.k == traits ? s : fill(s[1], traits)
+end
+
+function mutate!(e::VarianceControl, env_alleles::AbstractMatrix)
+    na = size(env_alleles, 2)
+    for _ in 1:randbinom(na, e.rate)
+        a = rand(1:na)
+        for r in 1:e.k
+            env_alleles[r, a] = e.persistence * env_alleles[r, a] + e.sd * randn()
+        end
+    end
+end
+
+# genomes with the variance-control alleles added after the architecture's
+function add_env_genomes(genomes::Array{Float64, 3}, e::VarianceControl)
+    rows, _, n = size(genomes)
+    env = zeros(rows, 2 * e.loci, n)
+    env[1:e.k, :, :] = e.init_sd .* randn(e.k, 2 * e.loci, n)
+    cat(genomes, env; dims = 2)
+end

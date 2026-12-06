@@ -3,65 +3,142 @@
 # ---- Life cycles ----------------------------------------------------------------------
 
 abstract type LifeCycle end
-struct WrightFisher <: LifeCycle end
+struct WrightFisher <: LifeCycle
+    selfing::Bool
+end
 struct Moran <: LifeCycle end
 struct ViabilitySelection <: LifeCycle
     mates::Int
     offspring_per_mate::Int
 end
+struct SibMating <: LifeCycle
+    pairs::Int
+end
+struct Selfing <: LifeCycle
+    parents::Int
+end
 
 """
-    wright_fisher()
+    wright_fisher(; selfing = true)
     moran()
     viability_selection(; mates = 2, offspring_per_mate = 2)
+    sib_mating(pairs = 1)
+    selfing(parents = 1)
 
-Life cycles, as in evomod2: discrete generations with parents drawn in
-proportion to fitness (default); overlapping generations (`n` birth-death
-events per generation); or separate sexes, `mates` random males per female,
-`offspring_per_mate` offspring each, viability selection on zygotes and
-regulation back to `n` (Jones, Arnold & Burger).
+Life cycles, as in evomod2.
+
+- `wright_fisher()` (default): discrete generations; every individual
+  mutates and the two parents of each of the `n` offspring are drawn with
+  probability proportional to fitness. A dam can be her own sire (probability
+  about `1/n`); with `selfing = false` she never is.
+- `moran()`: overlapping generations (`n` birth-death events per generation).
+- `viability_selection()`: separate sexes, `mates` random males per female,
+  `offspring_per_mate` offspring each, viability selection on zygotes and
+  regulation back to `n` (Jones, Arnold & Burger).
+- `sib_mating()`: discrete generations of full-sib mating, the usual way of
+  making inbred lines. Every generation, each individual mutates and `pairs`
+  pairs of distinct parents are drawn with probability proportional to
+  fitness; the `n` offspring are shared among the pairs (offspring `i` comes
+  from pair `i` modulo `pairs`). With `pairs = 1` all members of a generation
+  are full sibs, and the inbreeding coefficient follows
+  `F_t = (1 + 2 F_(t-1) + F_(t-2)) / 4`.
+- `selfing()`: discrete generations of self-fertilization. Every generation,
+  each individual mutates and `parents` individuals are drawn with
+  probability proportional to fitness; each produces its share of the `n`
+  offspring by selfing. With `parents = 1` (single-seed descent),
+  `F_t = 1 - (1 - F_0) / 2^t`.
+
+`found_lines` uses `sib_mating()` or `selfing()` to make many inbred lines
+from one population.
 """
-wright_fisher() = WrightFisher()
+wright_fisher(; selfing::Bool = true) = WrightFisher(selfing)
 moran() = Moran()
 function viability_selection(; mates = 2, offspring_per_mate = 2)
     mates * offspring_per_mate >= 2 ||
         throw(ArgumentError("each female needs at least 2 offspring (mates x offspring_per_mate)"))
     ViabilitySelection(mates, offspring_per_mate)
 end
+function sib_mating(pairs::Integer = 1)
+    pairs >= 1 || throw(ArgumentError("pairs must be a positive whole number"))
+    SibMating(pairs)
+end
+function selfing(parents::Integer = 1)
+    parents >= 1 || throw(ArgumentError("parents must be a positive whole number"))
+    Selfing(parents)
+end
+
+# life cycles that mate two distinct individuals
+needs_two(lc::LifeCycle) = false
+needs_two(lc::WrightFisher) = !lc.selfing
+needs_two(::SibMating) = true
 
 # ---- Model -------------------------------------------------------------------------------
 
-struct Model{A <: Architecture, M <: Mutation, R <: Recombination, L <: LifeCycle}
+struct Model{A <: Architecture, M <: Mutation, R <: Recombination, L <: LifeCycle,
+             E <: Union{Nothing, VarianceControl}}
     architecture::A
     mutation::M
     recombination::R
     life_cycle::L
     env_sd::Float64
     init_sd::Float64
+    environment::E
 end
 
 """
     evomod_model(architecture, mutation; env_sd = 0, init_sd = 0,
-                 recombination = free_recombination(), life_cycle = wright_fisher())
+                 recombination = free_recombination(), life_cycle = wright_fisher(),
+                 environment = nothing)
 
-A simulation model, as in evomod2.
+A simulation model, as in evomod2. `environment` is `nothing` (the
+environmental variance is the same for every individual) or
+`variance_control` loci, which make it depend on the genotype.
 """
 function evomod_model(architecture::Architecture, mutation; env_sd = 0.0, init_sd = 0.0,
-                      recombination = free_recombination(), life_cycle = wright_fisher())
+                      recombination = free_recombination(), life_cycle = wright_fisher(),
+                      environment = nothing)
+    env = make_environment(environment, ntraits(architecture), state_rows(architecture),
+                           nameof(typeof(architecture)))
+    env_loci = env === nothing ? 0 : env.loci
     Model(architecture, make_mutation(architecture, mutation),
-          make_recombination(recombination, nloci(architecture)), life_cycle,
-          float(env_sd), float(init_sd))
+          make_recombination(recombination, nloci(architecture) + env_loci), life_cycle,
+          float(env_sd), float(init_sd), env)
 end
 
 ntraits(m::Model) = ntraits(m.architecture)
 
+# Genome columns 1 .. trait_cols are the architecture's alleles; with
+# variance-control loci, the columns after them are theirs. The architecture
+# and the mutation model only see their own columns.
+trait_cols(m::Model) = 2 * nloci(m.architecture)
+trait_part(m::Model, g::AbstractMatrix) = m.environment === nothing ? g : view(g, :, 1:trait_cols(m))
+env_part(m::Model, g::AbstractMatrix) = view(g, :, (trait_cols(m) + 1):size(g, 2))
+
+function mutate_genome!(m::Model, g::AbstractMatrix)
+    mutate!(m.mutation, trait_part(m, g))
+    m.environment === nothing || mutate!(m.environment, env_part(m, g))
+    nothing
+end
+
+"Scale of the environmental effect on each trait (ones without variance control)."
+env_scale(m::Model, g::AbstractMatrix) = m.environment === nothing ? ones(ntraits(m)) :
+    control_scale(m.environment, env_part(m, g), ntraits(m))
+
 function Base.show(io::IO, m::Model)
-    pers = hasproperty(m.mutation, :persistence) ? m.mutation.persistence : 1.0
+    mu = m.mutation
+    pers = hasproperty(mu, :persistence) ? mu.persistence : 1.0
     print(io, "evomod model: ", nameof(typeof(m.architecture)), " (", nloci(m.architecture),
-          " loci, ", ntraits(m), " traits), ", nameof(typeof(m.mutation)),
-          pers == 1 ? " (random walk)" : pers == 0 ? " (house of cards)" : " (persistence $pers)",
+          " loci, ", ntraits(m), " traits), ",
+          mu isa PleiotropicVectorMutation ?
+              "pleiotropic vector mutation (size rate $(mu.rate_size), direction rate $(mu.rate_direction))" :
+              string(nameof(typeof(mu)), pers == 1 ? " (random walk)" : pers == 0 ? " (house of cards)" :
+                                                                        " (persistence $pers)"),
           ", ", nameof(typeof(m.recombination)), ", ", nameof(typeof(m.life_cycle)),
           ", env_sd = ", m.env_sd)
+    e = m.environment
+    e === nothing || print(io, ", variance control: ", e.loci, " loci, ", e.scale, " scale, ",
+                           e.per_trait ? "one value per trait" : "one value for all traits",
+                           ", dominance ", e.dominance)
 end
 
 # ---- Regimes -----------------------------------------------------------------------------
@@ -218,10 +295,28 @@ mutable struct Records
     failed::Vector{Int}            # individuals whose development failed
     mean_u::Vector{Vector{Float64}}  # developmental architectures: locus values
     cov_u::Vector{Matrix{Float64}}
+    mean_ve::Vector{Vector{Float64}}       # per trait: mean of env_sd^2 s^2
+    homozygosity::Vector{Vector{Float64}}  # architecture's loci, variance-control loci
+    mean_m::Vector{Vector{Float64}}        # variance-control loci: mean and variance of m
+    var_m::Vector{Vector{Float64}}
 end
 Records() = Records(Int[], Vector{Float64}[], Vector{Float64}[], Vector{Float64}[],
                     Matrix{Float64}[], Matrix{Float64}[], Matrix{Float64}[], Float64[], Int[],
-                    Vector{Float64}[], Matrix{Float64}[])
+                    Vector{Float64}[], Matrix{Float64}[], Vector{Float64}[], Vector{Float64}[],
+                    Vector{Float64}[], Vector{Float64}[])
+
+# Fraction of loci, in the given allele columns, whose two alleles are
+# identical, over all individuals; NaN if there are no such loci.
+function fraction_homozygous(genomes::AbstractArray{Float64, 3}, cols::AbstractUnitRange)
+    loci = length(cols) ÷ 2
+    (loci == 0 || size(genomes, 3) == 0) && return NaN
+    same = 0
+    for i in axes(genomes, 3), l in 1:loci
+        a = first(cols) + 2l - 2
+        same += all(r -> genomes[r, a, i] == genomes[r, a + 1, i], axes(genomes, 1))
+    end
+    same / (loci * size(genomes, 3))
+end
 
 mutable struct Population
     model::Model
@@ -260,7 +355,8 @@ function genic_covariance(arch::Architecture, genomes::Array{Float64, 3})
     genic .* (n / (n - 1))
 end
 
-function record!(rec::Records, gen, theta, X, Z, arch, genomes, w)
+function record!(rec::Records, gen, theta, X, Z, model::Model, genomes, w)
+    arch = model.architecture
     push!(rec.generation, gen)
     push!(rec.theta, copy(theta))
     # individuals whose development failed are left out of the statistics
@@ -268,6 +364,23 @@ function record!(rec::Records, gen, theta, X, Z, arch, genomes, w)
     push!(rec.failed, size(X, 2) - length(ok))
     if length(ok) < size(X, 2)
         X, Z, genomes = X[:, ok], Z[:, ok], genomes[:, :, ok]
+    end
+    # environmental variance and homozygosity (all individuals that developed)
+    tc, n = trait_cols(model), size(genomes, 3)
+    env = model.environment
+    ve = zeros(size(X, 1))
+    for i in 1:n
+        ve .+= env_scale(model, view(genomes, :, :, i)) .^ 2
+    end
+    push!(rec.mean_ve, model.env_sd^2 .* ve ./ n)
+    push!(rec.homozygosity, [fraction_homozygous(genomes, 1:tc),
+                             fraction_homozygous(genomes, (tc + 1):size(genomes, 2))])
+    if env !== nothing
+        M = reduce(hcat, [control_value(env, env_part(model, view(genomes, :, :, i))) for i in 1:n];
+                   init = zeros(env.k, 0))
+        push!(rec.mean_m, vec(mean(M, dims = 2)))
+        push!(rec.var_m, n > 1 ? vec(var(M, dims = 2)) : zeros(env.k))
+        genomes = genomes[:, 1:tc, :]      # the statistics below are for the architecture's loci
     end
     if arch isa Developmental
         U = dropdims(genomes[:, 1:2:end, :] .+ genomes[:, 2:2:end, :]; dims = 1)
@@ -331,28 +444,76 @@ end
 
 # ---- One generation of each life cycle ------------------------------------------------------
 
-function phenotype!(X, Z, i, arch, g, env_sd)
-    x = genotypic_value(arch, g)
+# x from the architecture's alleles; z = x + env_sd * s * Normal(0, I), with the
+# scale s from the variance-control loci (1 without them)
+function phenotype!(X, Z, i, m::Model, g)
+    arch, tg = m.architecture, trait_part(m, g)
+    x = genotypic_value(arch, tg)
     X[:, i] = x
-    Z[:, i] = phenotype(arch, g, x) .+ env_sd .* randn(size(X, 1))
+    e = m.env_sd .* randn(size(X, 1))
+    m.environment === nothing || (e .*= env_scale(m, g))
+    Z[:, i] = phenotype(arch, tg, x) .+ e
 end
 
-function generation!(::WrightFisher, pop, buffer, w, selective, logfit, shift)
-    m = pop.model
-    n = pop.n
-    for i in 1:n
-        mutate!(m.mutation, view(pop.genomes, :, :, i))
+# An index drawn with probability proportional to `w`, other than `exclude`
+# (uniformly among the others if they all have weight zero).
+function sample_other(w::Vector{Float64}, exclude::Int)
+    v = copy(w)
+    v[exclude] = 0
+    if sum(v) <= 0
+        v .= 1
+        v[exclude] = 0
     end
+    sample_weighted(cumsum(v))
+end
+
+# The sire and dam of each of the n offspring, drawn in proportion to fitness.
+function draw_parents(lc::WrightFisher, w::Vector{Float64}, n::Int)
     cumw = cumsum(w)
     sires = [sample_weighted(cumw) for _ in 1:n]
     dames = [sample_weighted(cumw) for _ in 1:n]
+    if !lc.selfing
+        for i in 1:n
+            dames[i] == sires[i] && (dames[i] = sample_other(w, sires[i]))
+        end
+    end
+    sires, dames
+end
+
+# `pairs` sire-dam pairs of distinct individuals; offspring i comes from pair
+# i mod pairs, so with one pair all offspring are full sibs
+function draw_parents(lc::SibMating, w::Vector{Float64}, n::Int)
+    cumw = cumsum(w)
+    sires = [sample_weighted(cumw) for _ in 1:lc.pairs]
+    dames = [sample_other(w, s) for s in sires]
+    pair = [mod1(i, lc.pairs) for i in 1:n]
+    sires[pair], dames[pair]
+end
+
+# `parents` individuals, each selfed; offspring i comes from parent i mod parents
+function draw_parents(lc::Selfing, w::Vector{Float64}, n::Int)
+    cumw = cumsum(w)
+    selfers = [sample_weighted(cumw) for _ in 1:lc.parents]
+    parent = selfers[[mod1(i, lc.parents) for i in 1:n]]
+    parent, parent
+end
+
+# Discrete generations: every individual mutates, then the parents of the n
+# offspring are drawn in proportion to fitness.
+function generation!(lc::Union{WrightFisher, SibMating, Selfing}, pop, buffer, w, selective, logfit, shift)
+    m = pop.model
+    n = pop.n
+    for i in 1:n
+        mutate_genome!(m, view(pop.genomes, :, :, i))
+    end
+    sires, dames = draw_parents(lc, w, n)
     for i in 1:n
         offspring!(m.recombination, view(pop.genomes, :, :, sires[i]), view(pop.genomes, :, :, dames[i]),
                    view(buffer, :, :, i))
     end
     pop.genomes, buffer = buffer, pop.genomes
     for i in 1:n
-        phenotype!(pop.x, pop.z, i, m.architecture, view(pop.genomes, :, :, i), m.env_sd)
+        phenotype!(pop.x, pop.z, i, m, view(pop.genomes, :, :, i))
     end
     buffer
 end
@@ -366,9 +527,9 @@ function generation!(::Moran, pop, buffer, w, selective, logfit, shift)
         dead = rand(1:n)
         sire, dame = draw(f), draw(f)
         offspring!(m.recombination, view(pop.genomes, :, :, sire), view(pop.genomes, :, :, dame), kid)
-        mutate!(m.mutation, kid)
+        mutate_genome!(m, kid)
         pop.genomes[:, :, dead] = kid
-        phenotype!(pop.x, pop.z, dead, m.architecture, kid, m.env_sd)
+        phenotype!(pop.x, pop.z, dead, m, kid)
         w_new = selective ? exp(logfit(view(pop.z, :, dead)) - shift) :
                 isnan(pop.z[1, dead]) ? 0.0 : 1.0
         add!(f, dead, w_new - w[dead])
@@ -392,8 +553,8 @@ function generation!(lc::ViabilitySelection, pop, buffer, w, selective, logfit, 
             k += 1
             g = view(zyg, :, :, k)
             offspring!(m.recombination, view(pop.genomes, :, :, male), view(pop.genomes, :, :, f), g)
-            mutate!(m.mutation, g)
-            phenotype!(zx, zz, k, m.architecture, g, m.env_sd)
+            mutate_genome!(m, g)
+            phenotype!(zx, zz, k, m, g)
             wz = selective ? exp(logfit(view(zz, :, k))) : isnan(zz[1, k]) ? 0.0 : 1.0
             rand() < wz && push!(survivors, k)
         end
@@ -433,17 +594,30 @@ function evolve(model::Model, regimes; n::Integer, record_every::Integer = 1, se
         throw(ArgumentError("viability_selection() needs an even population size"))
     arch = model.architecture
     p = ntraits(model)
-    genomes = initial === nothing ? init_genomes(arch, n, model.init_sd) : Array{Float64, 3}(initial)
-    size(genomes) == (state_rows(arch), 2 * nloci(arch), n) ||
-        throw(ArgumentError("initial must be $(state_rows(arch)) x $(2 * nloci(arch)) x $n"))
+    env = model.environment
+    total = nloci(arch) + (env === nothing ? 0 : env.loci)
+    if initial === nothing
+        genomes = init_genomes(arch, n, model.init_sd)
+        env === nothing || (genomes = add_env_genomes(genomes, env))
+    else
+        genomes = Array{Float64, 3}(initial)
+    end
+    size(genomes) == (state_rows(arch), 2 * total, n) ||
+        throw(ArgumentError("initial must be $(state_rows(arch)) x $(2 * total) x $n"))
     x = zeros(p, n)
     for i in 1:n
-        x[:, i] = genotypic_value(arch, view(genomes, :, :, i))
+        x[:, i] = genotypic_value(arch, trait_part(model, view(genomes, :, :, i)))
     end
-    z = x .+ model.env_sd .* randn(p, n)
+    noise = model.env_sd .* randn(p, n)
+    if env !== nothing
+        for i in 1:n
+            noise[:, i] .*= env_scale(model, view(genomes, :, :, i))
+        end
+    end
+    z = x .+ noise
     if arch isa Developmental && arch.environment !== nothing
         for i in 1:n
-            z[:, i] .+= phenotype(arch, view(genomes, :, :, i), x[:, i]) .- x[:, i]
+            z[:, i] .+= phenotype(arch, trait_part(model, view(genomes, :, :, i)), x[:, i]) .- x[:, i]
         end
     end
     pop = Population(model, n, genomes, x, z, 0, zeros(p), record_every, Records(), Any[])
@@ -459,6 +633,8 @@ end
 function run_regimes!(pop::Population, regimes, record_start::Bool)
     regimes = regimes isa Regime ? [regimes] : collect(regimes)
     m = pop.model
+    needs_two(m.life_cycle) && pop.n < 2 &&
+        throw(ArgumentError("this life cycle needs at least 2 individuals"))
     p = ntraits(m)
     arch = m.architecture
     theta = copy(pop.theta)
@@ -468,7 +644,7 @@ function run_regimes!(pop::Population, regimes, record_start::Bool)
         first_theta = (!has_theta(r1) || r1.theta === nothing) ? theta : collect(float.(r1.theta))
         f0 = regime_fitness(r1, first_theta, p)
         set_generation!(f0, pop.generation)
-        record!(pop.records, pop.generation, first_theta, pop.x, pop.z, arch, pop.genomes,
+        record!(pop.records, pop.generation, first_theta, pop.x, pop.z, m, pop.genomes,
                 f0 === nothing ? NaN : mean_w(f0))
     end
     buffer = similar(pop.genomes)
@@ -511,7 +687,7 @@ function run_regimes!(pop::Population, regimes, record_start::Bool)
             pop.generation += 1
             if pop.generation % pop.record_every == 0
                 set_generation!(logfit, pop.generation)
-                record!(pop.records, pop.generation, theta, pop.x, pop.z, arch, pop.genomes,
+                record!(pop.records, pop.generation, theta, pop.x, pop.z, m, pop.genomes,
                         selective ? mean_w(logfit) : NaN)
             end
         end
@@ -519,4 +695,88 @@ function run_regimes!(pop::Population, regimes, record_start::Bool)
     end
     pop.theta = theta
     pop
+end
+
+# ---- Inbred lines ---------------------------------------------------------------------------
+
+"""
+The result of `found_lines`: `lines` (the line populations), `base` (the
+generation of the base population at founding), `size` and `life_cycle`.
+"""
+struct Lines
+    lines::Vector{Population}
+    base::Int
+    size::Int
+    life_cycle::LifeCycle
+end
+
+Base.show(io::IO, x::Lines) =
+    print(io, "evomod lines: ", length(x.lines), " lines of ", x.size, " individuals, ",
+          nameof(typeof(x.life_cycle)), " for ", x.lines[1].generation - x.base,
+          " generations from generation ", x.base)
+
+"""
+    found_lines(pop, lines, size, regimes; life_cycle = sib_mating(), record_every = 1,
+                seed = nothing, threads = false)
+
+Found inbred lines from a population, as in evomod2: sample founders and run
+each set through a new life cycle, usually `sib_mating()` or `selfing()`, as
+in the classical experiments that compare the phenotypic variance of inbred
+lines with that of an outbred base population.
+
+Each line starts from `size` individuals drawn at random, without
+replacement, from `pop` (founders keep their genomes and phenotypes), and
+inherits the model, generation count and optimum of `pop`; only the life
+cycle changes. Each line then evolves through `regimes` (a regime or a vector
+of regimes) with its own records, which start with the founders. Every line
+gets its own seed, drawn after `Random.seed!(seed)`, so results do not depend
+on `threads`.
+
+`threads = true` runs the lines on the available threads. Do not use it when
+the model keeps state between developments (a `developmental` architecture
+with `memoize`, or a function that remembers earlier calls).
+
+Returns a `Lines` object; summarise it with `line_variances` and
+`line_summary`. The line populations are in its `lines` field.
+
+    model = evomod_model(additive(10, 1), mutation(0.01, 0.1); env_sd = 1, init_sd = 0.3,
+                         environment = variance_control(5; rate = 0.01, sd = 0.1, init_sd = 0.3,
+                                                        dominance = 0.2))
+    base = evolve(model, stabilizing(50; omega = 5); n = 200, seed = 1)
+    lines = found_lines(base, 20, 10, drift(10); seed = 2)
+    line_summary(lines)
+"""
+function found_lines(pop::Population, lines::Integer, size::Integer, regimes;
+                     life_cycle::LifeCycle = sib_mating(), record_every::Integer = 1,
+                     seed = nothing, threads::Bool = false)
+    lines >= 1 || throw(ArgumentError("lines must be a positive whole number"))
+    size >= 1 || throw(ArgumentError("size must be a positive whole number"))
+    record_every >= 1 || throw(ArgumentError("record_every must be a positive whole number"))
+    size <= pop.n || throw(ArgumentError("size ($size) is larger than the population ($(pop.n))"))
+    life_cycle isa ViabilitySelection && isodd(size) &&
+        throw(ArgumentError("viability_selection() needs an even line size (half females)"))
+    seed === nothing || Random.seed!(seed)
+    seeds = rand(UInt64, lines)
+    m = pop.model
+    model = Model(m.architecture, m.mutation, m.recombination, life_cycle, m.env_sd, m.init_sd,
+                  m.environment)
+    function one_line(i)
+        Random.seed!(seeds[i])
+        founders = sort(randperm(pop.n)[1:size])
+        line = Population(model, size, pop.genomes[:, :, founders], pop.x[:, founders],
+                          pop.z[:, founders], pop.generation, copy(pop.theta), record_every,
+                          Records(), Any[])
+        run_regimes!(line, regimes, true)
+    end
+    out = Vector{Population}(undef, lines)
+    if threads
+        Threads.@threads for i in 1:lines
+            out[i] = one_line(i)
+        end
+    else
+        for i in 1:lines
+            out[i] = one_line(i)
+        end
+    end
+    Lines(out, pop.generation, size, life_cycle)
 end

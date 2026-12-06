@@ -61,7 +61,8 @@ starts from, the sum of the two alleles at each locus.
 function locus_values(pop::Population)
     arch = pop.model.architecture
     arch isa Developmental || throw(ArgumentError("locus_values() is for developmental architectures"))
-    reduce(hcat, [locus_values(arch, view(pop.genomes, :, :, i)) for i in 1:pop.n])
+    g = trait_genomes(pop)
+    reduce(hcat, [locus_values(arch, view(g, :, :, i)) for i in 1:pop.n])
 end
 
 """
@@ -88,8 +89,74 @@ end
 development_failures(pop::Population) = DataFrame(generation = pop.records.generation,
                                                   failed = pop.records.failed)
 
-"Genomes of the current population (rows x alleles x individuals)."
+"""
+    genomes(pop)
+
+Genomes of the current population (rows x alleles x individuals). With
+`variance_control` loci, their alleles are the last `2 * loci` columns.
+"""
 genomes(pop::Population) = pop.genomes
+
+# The architecture's columns of genomes: drops the variance-control alleles,
+# which come after the architecture's 2 * loci columns.
+function architecture_columns(g::AbstractArray, arch::Architecture)
+    cols = 2 * nloci(arch)
+    size(g, 2) > cols || return g
+    ndims(g) == 2 ? view(g, :, 1:cols) : view(g, :, 1:cols, :)
+end
+trait_genomes(pop::Population) = architecture_columns(pop.genomes, pop.model.architecture)
+
+"""
+    environmental_variances(pop)
+
+For each trait at every recorded generation: the mean environmental variance
+of the population (`Ve`, the mean over individuals of `env_sd^2 * s^2`, or
+`env_sd^2` without `variance_control` loci), next to the phenotypic variance
+`P`. With variance-control loci, also the mean (`m_mean`) and variance
+(`m_var`) of their value `m` (the same for every trait unless `per_trait`).
+"""
+function environmental_variances(pop::Population)
+    r, p = pop.records, ntraits(pop.model)
+    out = DataFrame(generation = repeat(r.generation, inner = p),
+                    trait = repeat(trait_names(p), length(r.generation)),
+                    Ve = reduce(vcat, r.mean_ve), P = reduce(vcat, diag.(r.P)))
+    if !isempty(r.mean_m)
+        spread(v) = length(v) == p ? v : fill(v[1], p)
+        out.m_mean = reduce(vcat, spread.(r.mean_m))
+        out.m_var = reduce(vcat, spread.(r.var_m))
+    end
+    out
+end
+
+"""
+    homozygosity(pop)
+
+The fraction of loci whose two alleles are identical at every recorded
+generation, for the architecture's loci (`trait_loci`) and the
+variance-control loci (`variance_loci`, `NaN` without them). With continuous
+allelic effects two alleles are identical only when they are copies of one
+allele, so this tracks the inbreeding coefficient (new mutations aside).
+"""
+homozygosity(pop::Population) =
+    DataFrame(generation = pop.records.generation,
+              trait_loci = getindex.(pop.records.homozygosity, 1),
+              variance_loci = getindex.(pop.records.homozygosity, 2))
+
+"""
+    canalizer_values(pop)
+
+For the current population, the value `m` of the variance-control loci of
+every individual (`m`, `k x n`) and the scale of its environmental effect on
+each trait (`scale`, `traits x n`).
+"""
+function canalizer_values(pop::Population)
+    m = pop.model
+    env = m.environment
+    env === nothing && throw(ArgumentError("the model has no variance_control() loci"))
+    parts = [env_part(m, view(pop.genomes, :, :, i)) for i in 1:pop.n]
+    (m = reduce(hcat, [control_value(env, g) for g in parts]),
+     scale = reduce(hcat, [control_scale(env, g, ntraits(m)) for g in parts]))
+end
 
 architecture_of(x::Architecture) = x
 architecture_of(x::Model) = x.architecture
@@ -98,12 +165,13 @@ architecture_of(x::Population) = x.model.architecture
 "Genotypic values (traits x individuals) of a genome or an array of genomes."
 function genotypic_values(x, g::AbstractArray = genomes(x))
     arch = architecture_of(x)
+    g = architecture_columns(g, arch)
     ndims(g) == 2 && return genotypic_value(arch, g)
     reduce(hcat, [genotypic_value(arch, view(g, :, :, i)) for i in 1:size(g, 3)])
 end
 
 local_effects(pop::Population; individual = 1) =
-    local_effects(pop.model.architecture, view(pop.genomes, :, :, individual))
+    local_effects(pop.model.architecture, view(trait_genomes(pop), :, :, individual))
 local_effects(m::Model, g::AbstractMatrix) = local_effects(m.architecture, g)
 
 """
@@ -135,12 +203,12 @@ function g_decomposition(pop::Population; method = :genic, shuffles = 10)
     arch = pop.model.architecture
     G = cov(pop.x')
     if method == :genic
-        genic = genic_covariance(arch, pop.genomes)
+        genic = genic_covariance(arch, Array(trait_genomes(pop)))
         genic === nothing && throw(ArgumentError(
             "the genic part of G is only defined for architectures where genotypic values are sums of " *
             "allele effects (additive, binary_b); use method = :shuffle"))
     elseif method == :shuffle
-        genic = sum(cov(genotypic_values(arch, shuffle_genomes(pop.genomes))') for _ in 1:shuffles) ./ shuffles
+        genic = sum(cov(genotypic_values(arch, shuffle_genomes(trait_genomes(pop)))') for _ in 1:shuffles) ./ shuffles
     else
         throw(ArgumentError("method must be :genic or :shuffle"))
     end
@@ -157,7 +225,7 @@ function additive_covariance(pop::Population)
     arch = pop.model.architecture
     n = pop.n
     pred = reduce(vcat, [begin
-        g = view(pop.genomes, :, :, i)
+        g = view(trait_genomes(pop), :, :, i)
         s = arch isa BinaryB ? g[2:end, :] .* g[1, :]' : g
         vec(locus_effects(s))'
     end for i in 1:n])
@@ -182,12 +250,12 @@ function mutational_covariance(pop::Population; n::Integer = 10000, effects = fa
     p = ntraits(m)
     dx = zeros(p, n)
     for s in 1:n
-        g = pop.genomes[:, :, rand(1:pop.n)]
+        g = trait_genomes(pop)[:, :, rand(1:pop.n)]
         before = genotypic_value(m.architecture, g)
         mutate_one!(m.mutation, g)
         dx[:, s] = genotypic_value(m.architecture, g) .- before
     end
-    rate = expected_mutations(m.mutation, view(pop.genomes, :, :, 1))
+    rate = expected_mutations(m.mutation, view(trait_genomes(pop), :, :, 1))
     out = (mean = vec(mean(dx, dims = 2)), per_mutation = cov(dx'), expected_mutations = rate,
            M = rate .* (dx * dx' ./ n))
     effects ? merge(out, (effects = dx,)) : out
@@ -233,4 +301,49 @@ mean_autonomy(m::AbstractMatrix; n::Integer = 1000) = mean(autonomy(m, randn(siz
 function eigen_variance(m::AbstractMatrix)
     ev = sort(eigvals(Symmetric(Matrix(m))), rev = true)
     ev ./ sum(ev)
+end
+
+"""
+    line_variances(lines)
+
+One row per line, recorded generation and trait of the lines from
+`found_lines`: the line's trait mean (`mean_z`), phenotypic (`P`), genetic
+(`G`) and mean environmental (`Ve`) variances, the homozygosity of the
+architecture's and of the variance-control loci and, with variance-control
+loci, the mean of `m`.
+"""
+function line_variances(x::Lines)
+    reduce(vcat, [begin
+        r, p = pop.records, ntraits(pop.model)
+        gens = length(r.generation)
+        out = DataFrame(line = fill(i, p * gens), generation = repeat(r.generation, inner = p),
+                        trait = repeat(trait_names(p), gens),
+                        mean_z = reduce(vcat, r.mean_z), P = reduce(vcat, diag.(r.P)),
+                        G = reduce(vcat, diag.(r.G)), Ve = reduce(vcat, r.mean_ve),
+                        homozygosity_trait = repeat(getindex.(r.homozygosity, 1), inner = p),
+                        homozygosity_variance = repeat(getindex.(r.homozygosity, 2), inner = p))
+        if !isempty(r.mean_m)
+            out.m_mean = reduce(vcat, [length(v) == p ? v : fill(v[1], p) for v in r.mean_m])
+        end
+        out
+    end for (i, pop) in enumerate(x.lines)])
+end
+
+"""
+    line_summary(lines)
+
+Per generation and trait, over the lines from `found_lines`: averages of the
+within-line variances (`P_within`, `G_within`, `Ve_within`), the variance
+among line means (`among`, `NaN` with one line), the mean homozygosities and
+the number of lines.
+"""
+function line_summary(x::Lines)
+    v = line_variances(x)
+    out = combine(groupby(v, [:generation, :trait]),
+                  :P => mean => :P_within, :G => mean => :G_within, :Ve => mean => :Ve_within,
+                  :mean_z => (z -> length(z) > 1 ? var(z) : NaN) => :among,
+                  :homozygosity_trait => mean => :homozygosity_trait,
+                  :homozygosity_variance => mean => :homozygosity_variance,
+                  nrow => :lines)
+    sort!(out, [:generation, :trait])
 end
