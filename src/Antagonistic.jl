@@ -1,10 +1,13 @@
 """
 Antagonistic pleiotropy model.
 
-Like `BinaryB`, but entries of the ontogenetic matrix `b` are -1, 0 or 1, so an
-allele can push traits in opposite directions, and there is no environmental
-noise (`z = b * y`). Mutation of `b` sets a 0 entry to -1 or 1 and a non-zero
-entry to 0. Allelic effect vectors are classified as Modular, Antagonistic,
+Each allele has an effect `y`, and the ontogenetic matrix `b` (traits x
+alleles) says which traits it affects. As in the `binary_b` architecture of
+`EvoMod.Sim`, but entries of `b` are -1, 0 or 1, so an allele can push traits
+in opposite directions, and there is no environmental noise (`z = b * y`).
+Mutation adds `Normal(0, mu_sigma)` to allelic effects (rate `mu` per allele)
+and changes entries of `b` (rate `mu_b` per entry): a 0 entry becomes -1 or 1
+and a non-zero entry becomes 0. Allelic effect vectors are classified as Modular, Antagonistic,
 Local, Integrated or Neutral (`classifyBj`, defined for 4 traits).
 """
 module Antagonistic
@@ -79,7 +82,12 @@ function mutation!(pop::Population)
     end
 end
 
-"Free recombination; see `BinaryB.cross!`."
+"""
+    cross!(ind_1, ind_2, new_ind, alele_1, alele_2)
+
+Free recombination: alleles `2l - 1` and `2l` of locus `l` in the offspring
+are a random allele of that locus from `ind_1` and from `ind_2`.
+"""
 function cross!(ind_1::Individual, ind_2::Individual, new_ind::Individual,
                 alele_1::Vector{Int}, alele_2::Vector{Int})
     rand!(alele_1, 0:1)

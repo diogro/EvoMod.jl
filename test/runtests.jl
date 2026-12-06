@@ -4,11 +4,8 @@ using Random
 using Statistics
 using Test
 
-const B = EvoMod.BinaryB
 const A = EvoMod.Antagonistic
-const PV = EvoMod.PleiotropicVectors
 const GR = EvoMod.Growth
-const BM = EvoMod.BMatrix
 const ML = EvoMod.Multilinear
 
 @testset "EvoMod" begin
@@ -83,24 +80,6 @@ function check_generations(M, base_ind; n = 60)
     run
 end
 
-@testset "BinaryB" begin
-    base = B.Individual(20, 4, 0.8, 0.01, 0.001, 0.1)
-    @test base.m == 40
-    run = check_generations(B, base)
-    mom = run.moments[end]
-    @test all(x -> x in (0, 1), run[1].b)
-    @test size(mom["G"]) == (4, 4)
-    @test all(0 .< mom["h2"] .< 1)
-    @test run[1].x == run[1].b * run[1].y
-
-    # B mutation flips entries
-    Random.seed!(3)
-    ind = B.RandomInd(base)
-    b0 = copy(ind.b)
-    B.mutation!(ind, B.Binomial(0, 0.0), B.Binomial(1, 1.0))
-    @test sum(ind.b .!= b0) == 1
-end
-
 @testset "Antagonistic" begin
     base = A.Individual(20, 4, 0.01, 0.001, 0.1)
     run = check_generations(A, base)
@@ -116,41 +95,14 @@ end
     @test A.classifyBj([0, 0, 0, 0]) == "Neutral"
 end
 
-@testset "PleiotropicVectors" begin
-    base = PV.Individual(20, 4, 0.01, 0.1, 0.1)
-    run = check_generations(PV, base)
-    @test run[1].z ≈ vec(sum(run[1].b, dims = 2))
-    @test sum(run.moments[end]["count_b"].count) == base.m
-    @test PV.classifyBj([1.0, 1.0, 0.0, 0.0]) == "Modular"
-    @test PV.classifyBj([0.0, 0.0, 0.0, 0.0]) == "Neutral"
-
-    # mutation keeps the pleiotropic direction, also for negative effects
-    Random.seed!(4)
-    ind = PV.RandomInd(PV.Individual(5, 4, 1.0, 1e-6, 1e-6))
-    ind.y[1] = -0.5
-    u = [1.0, 2.0, 0.0, 0.0] / sqrt(5)
-    ind.b[:, 1] = u * ind.y[1]
-    for _ in 1:20
-        PV.mutation!(ind, PV.Binomial(1, 1.0))
-    end
-    @test ind.b[:, 1] / ind.y[1] ≈ u atol = 1e-3
-
-    # epistasis: fast phenotype equals the explicit double sum
-    Random.seed!(5)
-    e = PV.random_epistasis(5, 4, 1.0)
-    epi = PV.Individual(5, 4, 0.01, 0.1, 0.1, e)
-    ind = PV.RandomInd(epi)
-    z = vec(sum(ind.b, dims = 2))
-    for k in 1:4, i in 1:10, j in 1:(i - 1)
-        z[k] += e[i, j, k] * ind.b[k, i] * ind.b[k, j]
-    end
-    @test ind.z ≈ z
-    @test_throws ArgumentError PV.Individual(5, 4, 0.01, 0.1, 0.1, rand(10, 10, 4))
-    pop = PV.Population(10, epi); PV.RandomPop!(pop)
-    @test copy(pop)[1].e === e   # epistasis array stays shared
-    Random.seed!(6)
-    run = PV.run_pop(epi, 50, ["Stab"], [3]; progress = false)
-    @test run.generation == 3
+@testset "classify_direction" begin
+    @test classify_direction([1.0, 1.0, 0.0, 0.0]) == "Modular"
+    @test classify_direction([0.0, 0.0, -2.0, 0.1]) == "Local"
+    @test classify_direction([1.0, 0.9, -1.1, -1.0]) == "Antagonistic"
+    @test classify_direction([0.5, 0.5, 0.5, 0.5]) == "Integrated"
+    @test classify_direction([0.0, 0.0, 0.0, 0.0]) == "Neutral"
+    @test classify_direction([1.0 0; 1 0; 0 1; 0 0]) == ["Modular", "Local"]
+    @test_throws ArgumentError classify_direction([1.0, 0.0])
 end
 
 @testset "Growth" begin
@@ -245,21 +197,6 @@ end
         run = check_generations(ML, ML.Individual(par))
         @test run[1].x ≈ ML.genotypic_value(par, run[1].y)
     end
-end
-
-@testset "BMatrix" begin
-    Random.seed!(9)
-    c = BM.random_corr(5)
-    @test issymmetric(c)
-    @test diag(c) ≈ ones(5)
-    @test isposdef(c)
-    @test BM.pcasimilarity(c, c) ≈ 1
-    target = abs.(BM.random_corr(4))
-    b, d = BM.fit_b_matrix(target; n_cols = 30, t_steps = 20_000, max_rounds = 2)
-    proj = ones(4, 4); BM.project!(b, proj)
-    @test d ≈ BM.matrix_distance(target, proj)
-    start = ones(4, 4); BM.project!(rand(0:1, 4, 30), start)
-    @test d < BM.matrix_distance(target, start)
 end
 
 end

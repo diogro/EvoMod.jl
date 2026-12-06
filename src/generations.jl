@@ -1,5 +1,5 @@
-# Discrete-generation population machinery shared by the BinaryB,
-# Antagonistic and PleiotropicVectors models.
+# Discrete-generation population machinery shared by the Antagonistic
+# and Multilinear models.
 #
 # This file is `include`d inside each model module. The including module must
 # define a mutable struct `Individual` with fields `m` (number of alleles,

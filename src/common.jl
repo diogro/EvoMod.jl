@@ -7,7 +7,8 @@ module Common
 using LinearAlgebra
 using Statistics
 
-export twoModuleMatrix, lowerTri, AVGcorr, AVGratio, is_drift, is_directional
+export twoModuleMatrix, lowerTri, AVGcorr, AVGratio, is_drift, is_directional,
+       classify_direction, directional_matrices
 
 """
     twoModuleMatrix(vars, cor1, cor2)
@@ -64,5 +65,55 @@ is_drift(regime) = regime_name(regime) == "drift"
 
 "Regime with a moving optimum (any name starting with \"Dire\", e.g. \"Direct\")."
 is_directional(regime) = startswith(regime_name(regime), "dire")
+
+# Reference directions for classifying effect vectors (4 traits, modules 1:2 and 3:4)
+const directional_matrices = [
+    "Local" => Float64[1 0 0 0; 0 1 0 0; 0 0 1 0; 0 0 0 1;
+                       -1 0 0 0; 0 -1 0 0; 0 0 -1 0; 0 0 0 -1],
+    "Modular" => Float64[1 1 0 0; -1 -1 0 0; 0 0 1 1; 0 0 -1 -1;
+                         1 0.5 0 0; 0.5 1 0 0; -0.5 -1 0 0; -1 -0.5 0 0;
+                         0 0 0.5 1; 0 0 1 0.5; 0 0 -0.5 -1; 0 0 -1 -0.5],
+    "Antagonistic" => Float64[1 1 0 -1; 1 1 -1 0; 1 1 -1 -1; 1 0 0 -1; 1 0 -1 0;
+                              1 0 -1 -1; 0 1 0 -1; 0 1 -1 0; 0 1 -1 -1; 0 -1 1 1;
+                              0 -1 1 0; 0 -1 0 1; -1 0 1 1; -1 0 1 0; -1 0 0 1;
+                              -1 -1 1 1; -1 -1 1 0],
+    "Integrated" => Float64[1 1 1 1; 1 1 1 0; 1 1 0 1; 1 0 1 1; -1 -1 -1 -1;
+                            0 1 1 1; 0 -1 -1 -1; -1 0 -1 -1; -1 -1 0 -1; -1 -1 -1 0;
+                            0 1 0 1; 1 0 1 0; 0 1 1 0; 1 0 0 1; 0 -1 0 -1;
+                            -1 0 -1 0; 0 -1 -1 0; -1 0 0 -1],
+    "Intra module" => Float64[1 1 1 -1; 1 1 -1 1; 1 0 1 -1; 1 0 -1 1; 1 -1 1 1;
+                              1 -1 1 0; 1 -1 1 -1; 1 -1 0 1; 1 -1 0 0; 1 -1 0 -1;
+                              1 -1 -1 1; 1 -1 -1 0; 1 -1 -1 -1; 0 1 1 -1; 0 1 -1 1;
+                              0 0 1 -1; 0 0 -1 1; 0 -1 -1 1; -1 1 1 1; -1 1 1 0;
+                              -1 1 1 -1; -1 1 0 1; -1 1 0 0; -1 1 0 -1; -1 1 -1 1;
+                              -1 1 -1 0; -1 1 -1 -1; -1 0 1 -1; -1 0 -1 1; -1 -1 -1 1],
+]
+
+vectorCor(x, y) = dot(normalize(x), normalize(y))
+
+"""
+    classify_direction(v)
+
+Class of a continuous effect vector `v` (4 traits, modules 1:2 and 3:4): the
+class in `directional_matrices` with the reference direction closest to `v`
+by cosine, or "Neutral" if no reference direction has a positive cosine. A
+matrix is classified column by column, as the effect vectors returned by
+`Sim.allele_effects`.
+"""
+function classify_direction(v::AbstractVector{<:Real})
+    length(v) == 4 || throw(ArgumentError("classify_direction is defined for 4 traits"))
+    best = 0.0
+    key = "Neutral"
+    for (class, mat) in directional_matrices, i in axes(mat, 1)
+        corr = vectorCor(v, view(mat, i, :))
+        if corr > best
+            key = class
+            best = corr
+        end
+    end
+    key
+end
+
+classify_direction(b::AbstractMatrix{<:Real}) = [classify_direction(view(b, :, j)) for j in axes(b, 2)]
 
 end

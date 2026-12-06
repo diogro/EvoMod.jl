@@ -187,7 +187,7 @@ function mutation!(pop::Population)
     end
 end
 
-"Free recombination; see `BinaryB.cross!`."
+"Free recombination; see `Antagonistic.cross!`."
 function cross!(ind_1::Individual, ind_2::Individual, new_ind::Individual,
                 alele_1::Vector{Int}, alele_2::Vector{Int})
     rand!(alele_1, 0:1)

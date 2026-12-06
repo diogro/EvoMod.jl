@@ -1,7 +1,8 @@
 """
 Overlapping-generations model with juveniles and adults.
 
-Genetics as in `BinaryB` (binary `b`, `z = b * y`, no environmental noise),
+Genetics as in the `binary_b` architecture of `EvoMod.Sim` (binary `b`,
+`z = b * y`), with no environmental noise,
 but individuals have an age and become adults when `age > maturity`. Each time
 step:
 
@@ -241,7 +242,7 @@ moments!(pop::Population) = push!(pop.moments, moments(pop))
     run_pop(ind, n_e, selectionRegimes, regimeGenerations; a_theta, a_delta_theta, a_omega, j_theta, j_delta_theta, j_omega, thin = 100, progress = true)
     run_pop(pop, selectionRegimes, regimeGenerations; ...)
 
-As `BinaryB.run_pop`, with separate adult (`a_`) and juvenile (`j_`) fitness
+As `run_pop` of the other models (see `?EvoMod.Antagonistic.run_pop`), with separate adult (`a_`) and juvenile (`j_`) fitness
 surfaces. Generations are time steps.
 """
 function run_pop(ind::Individual, n_e::Integer,

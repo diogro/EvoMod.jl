@@ -8,21 +8,24 @@ doi:10.1073/pnas.1322632112.
 
 The original simulations of the paper are the C code in
 [lem-usp/evomod](https://github.com/lem-usp/evomod). This repository is a Julia
-package with that model and several extensions:
+package with that model and several extensions.
+
+`EvoMod.Sim` is the main engine: a port of the R package
+[evomod2](https://github.com/diogro/evomod2), used to prototype models and to
+cross-check it. It includes the model of the paper (`binary_b`) and
+pleiotropic vector mutation (`pleiotropic_mutation`). Three older modules have
+models that `Sim` does not:
 
 | Module | Model |
 |---|---|
-| `EvoMod.BinaryB` | Binary ontogenetic matrix `b`, `z = b * y + e` (as the C model) |
-| `EvoMod.Antagonistic` | Entries of `b` in {-1, 0, 1}; classification of effect vectors |
-| `EvoMod.PleiotropicVectors` | Continuous pleiotropic vectors, optional pairwise epistasis |
+| `EvoMod.Antagonistic` | Entries of the ontogenetic matrix `b` in {-1, 0, 1}; classification of effect vectors |
 | `EvoMod.Growth` | Overlapping generations: juveniles, adults, mortality |
-| `EvoMod.BMatrix` | Annealing search for a `b` whose row correlations match a target |
-| `EvoMod.Multilinear` | Allelic effect vectors; additive, or pairwise multilinear epistasis (Hansen & Wagner 2001) |
+| `EvoMod.Multilinear` | Allelic effect vectors; additive, or pairwise multilinear epistasis (Hansen & Wagner 2001). An independent implementation of models that `Sim` also has, used to cross-check evomod2 |
 
-Each model module documents its assumptions (`?EvoMod.BinaryB` in the REPL).
-
-This package is used to prototype models and to cross-check the R package
-[evomod2](https://github.com/diogro/evomod2).
+Each module documents its assumptions (`?EvoMod.Antagonistic` in the REPL).
+The `BinaryB` and `PleiotropicVectors` modules of versions up to 0.4.0 were
+removed in 0.5.0, because `Sim` covers them (see "Other models" below), and
+so was `BMatrix`, a search for binary matrices that no model used.
 
 ### EvoMod.Sim: the evomod2 engine in Julia
 
@@ -142,7 +145,7 @@ Rice's phenotype-landscape theory to a simulated population.
 
 ### Other models
 
-The original models of this package are submodules of their own. The multilinear model, for example:
+The older modules share another interface. The multilinear model, for example:
 
 ```julia
 julia> using EvoMod, EvoMod.Multilinear, LinearAlgebra
@@ -151,6 +154,23 @@ julia> par = Params(50, 2; mu = 0.005, mutation_cov = 0.05, v_e = 1.0, epsilon =
 julia> pop = run_pop(par, 1000, ["Stab", "Direct"], [2000, 2000];
                      delta_theta = [0.005, 0.0], omega = 20 * Matrix(1.0I, 2, 2), thin = 20)
 ```
+
+`run_pop` takes a list of regimes ("Drift": no selection; names starting with
+"Dire": the optimum moves by `delta_theta` each generation; anything else:
+stabilizing selection) and records `moments(pop)` every `thin` generations in
+`pop.moments`.
+
+Two modules were removed in 0.5.0. Their models in `Sim`:
+
+| Removed | In `EvoMod.Sim` |
+|---|---|
+| `BinaryB` | `binary_b(loci, traits)` with `binary_b_mutation(rate, sd, rate_b)` and `env_sd` |
+| `PleiotropicVectors` | `additive(loci, traits)` with `pleiotropic_mutation`, which mutates size and direction at separate rates (the old module changed both in every mutation) |
+| `PleiotropicVectors` with epistasis | `multilinear` with `pairwise_epsilon` (a tensor per pair of loci, not the old coefficients per pair of alleles) |
+
+`classify_direction` (the old `PleiotropicVectors.classifyBj`) classifies
+continuous effect vectors, such as the columns of `allele_effects`, as Local,
+Modular, Antagonistic, Integrated or Intra module.
 
 Requirements
 ------------
@@ -164,26 +184,22 @@ Using the package
 ```julia
 julia> ]activate .
 julia> ]instantiate
-julia> using EvoMod, EvoMod.BinaryB, LinearAlgebra
-julia> ind = Individual(100, 8, 0.8, 0.0005, 0.0001, 0.02)  # loci, traits, v_e, mu, mu_b, mu_sigma
+julia> using EvoMod, EvoMod.Sim
 julia> p = 8; delta = 0.02 * [ones(4); -ones(4)]
-julia> pop = run_pop(ind, 1000, ["Drift", "Stab", "Direct"], [500, 1500, 2000];
-                     delta_theta = delta, omega = 10 * Matrix(1.0I, p, p), thin = 100)
-julia> AVGcorr(pop.moments[end]["corrG"])   # (within-module correlations, between-module)
+julia> model = evomod_model(binary_b(100, p), binary_b_mutation(0.0005, 0.02, 0.0001); env_sd = 0.8)
+julia> pop = evolve(model, [drift(500), stabilizing(1500; omega = 10), directional(2000; omega = 10, delta_theta = delta)];
+                    n = 1000, record_every = 100)
+julia> G = g_matrices(pop)[4000]      # recorded matrices are keyed by generation
+julia> avg_corr(G)                    # mean correlation within modules, between modules, and their ratio
 ```
-
-`run_pop` takes a list of regimes ("Drift": no selection; names starting with
-"Dire": the optimum moves by `delta_theta` each generation; anything else:
-stabilizing selection) and records `moments(pop)` every `thin` generations in
-`pop.moments`.
 
 Run the tests with `]test`.
 
 Notebooks
 ---------
 
-`notebooks/` has one notebook per model, with the parameters used in the
-original explorations. They use their own environment (`notebooks/Project.toml`,
+`notebooks/` has one notebook for each of the older modules, with the
+parameters used in the original explorations. They use their own environment (`notebooks/Project.toml`,
 which loads this package from `..`) and Gadfly for plots; figures are written to
 `notebooks/figures/`. To run them in Jupyter, install the Julia kernel once:
 
