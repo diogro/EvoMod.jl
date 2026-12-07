@@ -821,6 +821,13 @@ end
     @test size(environmental_variances(pop), 1) == 2 * 21 && size(age_structure(pop), 1) == 21
     dev = evomod_model(developmental(u -> u[1] * u[2], [1.0, 1.0]), mutation(0.05, 0.1); life_cycle = lc)
     @test evolve(dev, landscape(20, z -> exp(-(z[1] - 2)^2)); n = 60, seed = 10) isa Sim.Population
+    # mutational_covariance skips lethal mutants and reports lethal_fraction
+    leth_dev = developmental(u -> u[1] > 0.0 ? [u[1], 2u[1]] : throw(DomainError(u[1])), [0.5];
+                             lethal = DomainError)
+    leth_pop = evolve(evomod_model(leth_dev, mutation(0.05, 0.5)), drift(0); n = 100, seed = 12)
+    mc_leth = mutational_covariance(leth_pop; n = 2000, effects = true)
+    @test all(isfinite, mc_leth.M) && 0 < mc_leth.lethal_fraction < 1
+    @test size(mc_leth.effects) == (2, 2000) && count(c -> any(isnan, c), eachcol(mc_leth.effects)) > 0
     # lines can be founded with it, and from it
     base = evolve(mk(lc), stabilizing(10; omega = 2); n = 60, seed = 11)
     @test all(l -> l.life === nothing, found_lines(base, 3, 6, drift(3); seed = 1).lines)

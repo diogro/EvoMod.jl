@@ -256,23 +256,40 @@ end
 """
     mutational_covariance(pop; n = 10000, effects = false)
 
-Effects of single mutations on genotypic values, on genomes drawn from the
-population: mean effect, per-mutation covariance, expected mutations per
-genome per generation, and `M` per generation.
+Effects of single mutations on genotypic values, on viable genomes drawn from
+the population: mean viable effect, per-mutation covariance among viable mutants,
+expected mutations per genome per generation, `M` per generation (scaled by the
+viable fraction), and `lethal_fraction` (fraction of mutants whose development
+failed). With `effects = true`, also returns `effects` (`traits × n`, with
+`NaN` columns for failed mutants).
 """
 function mutational_covariance(pop::Population; n::Integer = 10000, effects = false)
     m = pop.model
     p = ntraits(m)
-    dx = zeros(p, n)
+    viable = findall(i -> all(isfinite, view(pop.x, :, i)), 1:pop.n)
+    isempty(viable) && throw(ArgumentError("population has no viable individuals"))
+    dx = fill(NaN, p, n)
     for s in 1:n
-        g = trait_genomes(pop)[:, :, rand(1:pop.n)]
+        idx = viable[rand(1:length(viable))]
+        g = trait_genomes(pop)[:, :, idx]
         before = genotypic_value(m.architecture, g)
         mutate_one!(m.mutation, g)
-        dx[:, s] = genotypic_value(m.architecture, g) .- before
+        after = genotypic_value(m.architecture, g)
+        (all(isfinite, before) && all(isfinite, after)) && (dx[:, s] = after .- before)
     end
-    rate = expected_mutations(m.mutation, view(trait_genomes(pop), :, :, 1))
-    out = (mean = vec(mean(dx, dims = 2)), per_mutation = cov(dx'), expected_mutations = rate,
-           M = rate .* (dx * dx' ./ n))
+    ok = findall(s -> all(isfinite, view(dx, :, s)), 1:n)
+    n_ok = length(ok)
+    lethal_fraction = (n - n_ok) / n
+    rate = expected_mutations(m.mutation, view(trait_genomes(pop), :, :, viable[1]))
+    if n_ok == 0
+        out = (mean = fill(NaN, p), per_mutation = fill(NaN, p, p), expected_mutations = rate,
+               M = fill(NaN, p, p), lethal_fraction = lethal_fraction)
+    else
+        dx_ok = view(dx, :, ok)
+        pm = n_ok > 1 ? cov(dx_ok') : fill(NaN, p, p)
+        out = (mean = vec(mean(dx_ok, dims = 2)), per_mutation = pm, expected_mutations = rate,
+               M = rate .* (dx_ok * dx_ok' ./ n), lethal_fraction = lethal_fraction)
+    end
     effects ? merge(out, (effects = dx,)) : out
 end
 
