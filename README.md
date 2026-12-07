@@ -28,7 +28,7 @@ removed because `Sim` covers them (see "Older modules" below): `BinaryB`,
 |---|---|
 | Architectures | `additive`, `multilinear` (with `random_epsilon` or `pairwise_epsilon`), `binary_b`, `contribution_matrix` |
 | Development as a function (Julia only) | `developmental(develop, start)`: the genotypic value is any function of the locus values |
-| Mutation | `mutation`, `hoc_mutation`, `binary_b_mutation`, `contribution_mutation` (`persistence` keyword); `pleiotropic_mutation` (size and direction of effect vectors mutate at separate rates) |
+| Mutation | `mutation` (`joint` and `persistence` keywords), `hoc_mutation`, `binary_b_mutation`, `contribution_mutation` (`persistence` keyword); `pleiotropic_mutation` (size and direction of effect vectors mutate at separate rates) |
 | Recombination | `free_recombination`, `genetic_map`, `linkage` |
 | Life cycles | `wright_fisher` (`selfing = false` forbids selfing), `moran`, `viability_selection`, `sib_mating`, `selfing` |
 | Ages and stages (Julia only) | `age_structured` life cycle (juveniles and adults, mortality by fitness), `by_stage` regime, `age_structure` |
@@ -36,7 +36,7 @@ removed because `Sim` covers them (see "Older modules" below): `BinaryB`,
 | Environment | `variance_control`: loci that set each individual's environmental variance (exponential, linear or quadratic scale, dominance, per trait or shared) |
 | Regimes | `drift`, `stabilizing`, `directional`, `fluctuating`; `landscape(generations, fitness)` for any fitness function (Julia only) |
 | Results | `trait_means`, `variances`, `g_matrices` (`component = :genic` / `:ld`), `p_matrices`, `mean_fitness`, `genomes`; for `developmental`: `locus_values`, `locus_means`, `locus_covariances`, `development_failures`; `environmental_variances`, `homozygosity`, `canalizer_values` |
-| Analysis | `g_decomposition` (`method = :shuffle`), `shuffle_genomes`, `additive_covariance`, `mutational_covariance`, `genotypic_values`, `local_effects`, `avg_corr`, `autonomy`, `mean_autonomy`, `eigen_variance` |
+| Analysis | `g_decomposition` (`method = :shuffle`), `shuffle_genomes`, `additive_covariance`, `mutational_covariance` (skips lethal mutants and reports `lethal_fraction`), `genotypic_values`, `local_effects`, `avg_corr`, `autonomy`, `mean_autonomy`, `eigen_variance` |
 
 ```julia
 julia> using EvoMod.Sim, LinearAlgebra
@@ -125,7 +125,8 @@ Options of `developmental` (see its docstring):
 - `lower`, `upper`: bounds on the locus values.
 - `lethal`: exception types that mean development failed. Such individuals,
   and those with non-finite values, do not reproduce and are left out of the
-  records; `development_failures(pop)` counts them.
+  records; `development_failures(pop)` counts them, and
+  `mutational_covariance(pop)` skips lethal mutants and reports `lethal_fraction`.
 - `environment = () -> e` with `reference`: each individual develops as
   `develop(u, e)` in its own environment, and its genotypic value is
   `develop(u, reference)`. Use it for developmental noise and plasticity.
@@ -138,10 +139,30 @@ loci 3 and 4 another: each copy of a gene mutates with probability `rate`, and
 one mutation changes that copy's allele at every locus of the gene. Give the
 loci of a gene a `linkage` rate of 0 so that a copy is also inherited whole.
 
-[DevModeling.jl](https://github.com/diogro/DevModeling) has an extension for
-this architecture: `developmental(grn)` for its Hill gene regulatory
-networks, and `PointDistribution(pop)` and `sample_moments(pop, n)` to apply
-Rice's phenotype-landscape theory to a simulated population.
+[DevModeling.jl](https://github.com/diogro/DevModeling) has an extension that
+bridges `Sim` across all of its `DevelopmentalMap` types (metabolic pathways,
+resource allocation trees, UMF and quadratic epistasis maps, reaction norms,
+ontogenetic growth curves, morphogen gradients and thresholds, Hill and
+Wagner GRNs, bistable switches, and `LogMap`/`NoisyMap` wrappers).
+`developmental(map)` automatically wires locus bounds, `lethal` errors,
+`default_environment`/`reference`, Newton warm-starts for `SteadyStateMap`s, and
+`gene_groups(map)` for `joint` mutation, while `trait_landscapes`,
+`env_landscapes`, `PointDistribution(pop)`, `sample_moments(pop, n)`, and
+`gaussian_fitness` bring Rice's phenotype-landscape theory directly onto
+simulated populations:
+
+```julia
+julia> using DevModeling, EvoMod.Sim
+julia> m = log_map(branched_pathway(2; upstream = 0.4, branch_enzymes = [1.0, 1.0]))
+julia> model = evomod_model(developmental(m), mutation(0.02, 0.05); init_sd = 0.05)
+julia> pop = evolve(model, stabilizing(200; omega = 1.0); n = 500, seed = 1)
+julia> mutational_covariance(pop).M     # compare against m_matrix(m, ...)
+julia> PointDistribution(pop)           # exact population factor distribution
+```
+
+See [`examples/wagner1997`](examples/wagner1997/README.md) for the Wagner,
+Booth & Bagheri-Chaichian (1997) canalization simulations built with
+`developmental`, `variance_control`, and `joint` mutation.
 
 ### Ages and stages
 
