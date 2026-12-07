@@ -27,7 +27,7 @@ removed because `Sim` covers them (see "Older modules" below): `BinaryB`,
 | Component | Functions |
 |---|---|
 | Architectures | `additive`, `multilinear` (with `random_epsilon` or `pairwise_epsilon`), `binary_b`, `contribution_matrix` |
-| Development as a function (Julia only) | `developmental(develop, start)`: the genotypic value is any function of the locus values |
+| Development as a function (Julia only) | `developmental(develop, start)`: the genotypic value is any function of the locus values (`dominance` keyword for dominance at the locus level) |
 | Mutation | `mutation` (`joint` and `persistence` keywords), `hoc_mutation`, `binary_b_mutation`, `contribution_mutation` (`persistence` keyword); `pleiotropic_mutation` (size and direction of effect vectors mutate at separate rates) |
 | Recombination | `free_recombination`, `genetic_map`, `linkage` |
 | Life cycles | `wright_fisher` (`selfing = false` forbids selfing), `moran`, `viability_selection`, `sib_mating`, `selfing` |
@@ -52,7 +52,7 @@ Keyword arguments replace R's named arguments (`stabilizing(2000; omega = 10)`),
 symbols replace strings (`structure = :independent`, `method = :shuffle`),
 and recorded matrices are `Dict`s keyed by generation. Random numbers come
 from Julia's generator, so results agree with evomod2 in distribution, not
-number for number; `validation/cross_check_sim.R` in evomod2 compares the
+number for number; `validation/cross_check.R` in evomod2 compares the
 two.
 
 ### Genetic control of the environmental variance
@@ -103,7 +103,7 @@ Every line has its own seed, so results do not depend on `threads = true`.
 ### Development as any function
 
 `developmental(develop, start)` is an architecture that evomod2 does not
-have. Each locus holds one number (the sum of its two alleles), and
+have. Each locus holds one number (by default the sum of its two alleles), and
 `develop(u)` turns the vector of locus values into the genotypic value. It can
 be a phenotype landscape, the steady state of a gene regulatory network, a
 developmental process integrated in time, or any other Julia function. The
@@ -132,6 +132,14 @@ Options of `developmental` (see its docstring):
   `develop(u, reference)`. Use it for developmental noise and plasticity.
 - `memoize`: keep developed genotypes, for slow development with repeated
   genotypes.
+- `dominance = h` (a number or one per locus): the locus value becomes
+  `2 * ((1 - h) * min(a1, a2) + h * max(a1, a2))`, the rule of
+  `variance_control`, instead of `a1 + a2`. By default a heterozygote lies
+  halfway between the homozygotes in `u`, so dominance in the traits comes
+  only from the curvature of `develop` (as in metabolic theories of
+  dominance). `h` adds dominance with no mechanism behind it, so that
+  dominance and curvature can be set independently. Homozygotes do not depend
+  on `h`.
 
 A gene can carry several values that mutate together.
 `mutation(rate, sd; joint = [[1, 2], [3, 4]])` makes loci 1 and 2 one gene and

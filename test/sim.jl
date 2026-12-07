@@ -2,6 +2,7 @@
 using EvoMod.Sim
 using EvoMod.Sim: locus_effects, ntraits, mutate!, mutate_one!, Fenwick, draw, add!
 using LinearAlgebra, Random, Statistics, Test
+using Distributions: Normal, cdf
 
 const S = EvoMod.Sim
 
@@ -247,6 +248,28 @@ end
     @test_throws ArgumentError developmental((u, e) -> u[1] + e, [1.0]; environment = randn)
     @test_throws ArgumentError evomod_model(arch, mutation(0.01, [1.0 0; 0 1]))
     @test_throws ArgumentError evomod_model(arch, binary_b_mutation(0.01, 0.1, 0.01))
+
+    # dominance at the level of the locus value: the larger allele has weight h
+    g2 = [0.1 0.5 0.3 0.3]       # locus 1 heterozygous, locus 2 homozygous
+    @test S.locus_values(developmental(sum, [0.0, 0.0]), g2) ≈ [0.6, 0.6]
+    dom = developmental(sum, [0.0, 0.0]; dominance = 0.1)
+    @test S.locus_values(dom, g2) ≈ [2 * (0.9 * 0.1 + 0.1 * 0.5), 0.6]
+    @test genotypic_value(dom, g2) ≈ [2 * (0.9 * 0.1 + 0.1 * 0.5) + 0.6]
+    @test S.locus_values(developmental(sum, [0.0, 0.0]; dominance = [1, 0]), g2) ≈ [1.0, 0.6]
+    @test S.locus_values(developmental(sum, [0.0, 0.0]; dominance = [0, 1]), g2) ≈ [0.2, 0.6]
+    @test_throws ArgumentError developmental(sum, [0.0, 0.0]; dominance = 1.5)
+    @test_throws ArgumentError developmental(sum, [0.0, 0.0]; dominance = [0.5])
+    @test occursin("locus-value dominance 0.1", sprint(show, evomod_model(dom, mutation(0.01, 0.1))))
+    @test !occursin("locus-value dominance", sprint(show, evomod_model(arch, mutation(0.01, 0.1))))
+    # the records and locus_values() follow the same rule
+    m = evomod_model(developmental(u -> u[1], [0.0]; dominance = 0.2), mutation(0.0, 0.1); init_sd = 0.3)
+    pop = evolve(m, drift(2); n = 200, record_every = 2, seed = 40)
+    @test pop.x[1, :] ≈ locus_values(pop)[1, :]
+    @test locus_means(pop)[:, end] ≈ vec(mean(locus_values(pop), dims = 2))
+    @test locus_covariances(pop)[pop.generation] ≈ cov(locus_values(pop)')
+    # with h < 0.5 the larger allele is partially recessive, so heterozygotes
+    # sit below the midpoint of the two alleles
+    @test mean(locus_values(pop)) < mean(sum(genomes(pop), dims = 2)) - 0.05
 
     # a monomorphic start, then mutation with one sd per locus and bounds
     m = evomod_model(developmental(f, [0.5, 3.0, 1.0]; lower = [0, 0, 0.99], upper = [Inf, Inf, 1.01]),
@@ -604,6 +627,37 @@ end
     @test mean_ve(:linear, 0.5, 12) ≈ ones(5) rtol = 0.02
     @test mean_ve(:linear, 0.2, 14) ≈ 1 .+ (2 * 0.2 - 1) * 2 * sqrt(v / pi) .* (1 .- f) rtol = 0.02
     @test mean_ve(:quadratic, 0.5, 16) ≈ 1 .+ 2 * v .* (1 .+ f) rtol = 0.03
+
+    # The same model through a developmental architecture with dominance:
+    # development z = exp(u / 2) * e makes the environmental variance exp(u),
+    # a convex map, and dominance acts on u. One locus, alleles iid N(0, sqrt(v)),
+    # c = 2h - 1. Two different alleles give u = (a1 + a2) + c |a1 - a2|, a sum
+    # and a difference that are independent N(0, sqrt(2v)), so the mean Ve is
+    # e^v * 2 e^(c^2 v) Phi(c sqrt(2v)); two copies of one allele give e^(2v).
+    v = 0.1
+    for hd in (0.2, 0.5)
+        c = 2hd - 1
+        outbred = exp(v) * 2 * exp(c^2 * v) * cdf(Normal(), c * sqrt(2v))
+        arch = developmental((u, e) -> exp(u[1] / 2) * e, [0.0]; dominance = hd,
+                             environment = randn, reference = 0.0)
+        base = evolve(evomod_model(arch, mutation(0.0, 0.1); env_sd = 0, init_sd = sqrt(v)),
+                      drift(1); n = 4000, seed = 18)
+        s = line_summary(found_lines(base, 1000, 10, drift(4); life_cycle = selfing(), seed = 19))
+        @test s.G_within ≈ zeros(5) atol = 1e-12      # genotypic value develop(u, 0) = 0
+        @test s.P_within ≈ (1 .- f) .* outbred .+ f .* exp(2v) rtol = 0.03
+    end
+
+    # Dominance changes only heterozygotes: once the lines are fully inbred,
+    # their genotypic values do not depend on h
+    dev(hd) = evomod_model(developmental(u -> [u[1] * u[2], u[1]^2], [1.0, 1.0]; dominance = hd),
+                           mutation(0.0, 0.1); init_sd = 0.3)
+    selfed(hd) = found_lines(evolve(dev(hd), drift(1); n = 200, seed = 20), 20, 2, drift(40);
+                             life_cycle = selfing(), seed = 21)
+    l5, l2 = selfed(0.5), selfed(0.2)
+    @test all(line_summary(l5).homozygosity_trait[end] .== 1)
+    @test all(genomes(a) == genomes(b) for (a, b) in zip(l5.lines, l2.lines))
+    @test all(a.x ≈ b.x for (a, b) in zip(l5.lines, l2.lines))
+    @test line_summary(l5).P_within[1] != line_summary(l2).P_within[1]
 
     # found_lines() keeps founders, generations and reproducibility
     base = base_population(11, variance_control(2; rate = 0.01, sd = 0.1, init_sd = 0.3))

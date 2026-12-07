@@ -48,9 +48,10 @@ struct ContributionMatrix <: Architecture
 end
 
 """
-Developmental: each allele is one number, the value of a locus is the sum of
-its two alleles, and the genotypic value is `develop(u)` for the vector `u` of
-locus values, where `develop` is any function. See `developmental`.
+Developmental: each allele is one number, the value of a locus combines its
+two alleles (their sum unless `dominance` is set), and the genotypic value is
+`develop(u)` for the vector `u` of locus values, where `develop` is any
+function. See `developmental`.
 """
 struct Developmental{F, E} <: Architecture
     loci::Int
@@ -59,6 +60,7 @@ struct Developmental{F, E} <: Architecture
     start::Vector{Float64}
     lower::Vector{Float64}
     upper::Vector{Float64}
+    dominance::Vector{Float64}     # h of the larger allele, per locus (0.5: sum of alleles)
     environment::E                 # nothing, or () -> e
     reference::Any                 # the environment that defines the genotypic value
     lethal::Tuple                  # exception types that mean "development failed"
@@ -121,11 +123,13 @@ per_locus(v::AbstractVector, loci, what) = length(v) == loci ? collect(Float64, 
 
 """
     developmental(develop, start; traits = nothing, lower = -Inf, upper = Inf,
-                  environment = nothing, reference = nothing, lethal = (), memoize = 0)
+                  dominance = 0.5, environment = nothing, reference = nothing,
+                  lethal = (), memoize = 0)
 
 An architecture where development is any function. Each locus holds one
-number (the sum of its two alleles), and `develop(u)` turns the vector `u` of
-locus values into the genotypic value: a number or a vector of traits.
+number (by default the sum of its two alleles), and `develop(u)` turns the
+vector `u` of locus values into the genotypic value: a number or a vector of
+traits.
 `develop` can be a phenotype landscape, the steady state of a gene regulatory
 network, an integrated developmental process, or anything else that Julia can
 compute. A tuple of functions, one per trait, is also accepted.
@@ -136,6 +140,24 @@ number of loci. Locus values are kept within `[lower, upper]` (numbers, or one
 value per locus). Use `mutation(rate, sd)` with this architecture: `sd` is the
 standard deviation of a mutation's effect on an allele, a number or one value
 per locus.
+
+Dominance. By default a locus value is the sum of its two alleles, so a
+heterozygote lies halfway between the two homozygotes in `u`. Any dominance
+in the traits then comes from the curvature of `develop` alone, as in
+metabolic theories of dominance (Kacser & Burns 1981). `dominance = h` (a
+number or one value per locus, between 0 and 1) adds dominance at the level
+of the locus value, with the same rule as `variance_control`: alleles `a1`,
+`a2` give `u = 2 * ((1 - h) * min(a1, a2) + h * max(a1, a2))`, which is
+`a1 + a2` when `h = 0.5`. With `h < 0.5` the allele with the larger value is
+partially recessive. Homozygotes (`u = 2a`) do not depend on `h`, so it
+changes only heterozygotes, the genotypes that inbreeding removes.
+This option is phenomenological: no mechanism sits behind it. Which allele
+dominates follows from its value alone (the larger one, with weight `h`).
+Use it to set dominance and the curvature of `develop` independently, for
+example to compare a map that is linear in `u` with dominance against a
+curved map without it. Leave it at 0.5 when dominance should emerge from
+the developmental map itself. `locus_values` and the records (`locus_means`,
+`locus_covariances`) use the same rule.
 
 Failed development. An individual whose `develop` returns a non-finite value,
 or throws an exception of one of the types in `lethal`, has `NaN` genotypic
@@ -160,13 +182,15 @@ development is slow and genotypes repeat (few loci, low mutation rates).
     locus_means(pop)
 """
 function developmental(develop, start::AbstractVector{<:Real}; traits = nothing, lower = -Inf,
-                       upper = Inf, environment = nothing, reference = nothing, lethal = (),
-                       memoize::Integer = 0)
+                       upper = Inf, dominance = 0.5, environment = nothing, reference = nothing,
+                       lethal = (), memoize::Integer = 0)
     f = develop isa Tuple ? (u, e...) -> [φ(u, e...) for φ in develop] : develop
     loci = length(start)
     loci >= 1 || throw(ArgumentError("start must have at least one locus"))
     lo, hi = per_locus(lower, loci, "lower"), per_locus(upper, loci, "upper")
     all(lo .< hi) || throw(ArgumentError("lower must be below upper"))
+    h = per_locus(dominance, loci, "dominance")
+    all(x -> 0 <= x <= 1, h) || throw(ArgumentError("dominance must be between 0 and 1"))
     s = collect(Float64, start)
     all(lo .<= s .<= hi) || throw(ArgumentError("start must be within [lower, upper]"))
     environment === nothing || reference !== nothing || throw(ArgumentError(
@@ -184,12 +208,20 @@ function developmental(develop, start::AbstractVector{<:Real}; traits = nothing,
         end
         traits = length(z)
     end
-    Developmental(loci, Int(traits), f, s, lo, hi, environment, reference, leth, Int(memoize),
+    Developmental(loci, Int(traits), f, s, lo, hi, h, environment, reference, leth, Int(memoize),
                   Dict{Vector{Float64}, Vector{Float64}}())
 end
 
-"Locus values (the sum of the two alleles of each locus) of a `developmental` genome."
-locus_values(::Developmental, g::AbstractMatrix) = [g[1, 2l - 1] + g[1, 2l] for l in 1:(size(g, 2) ÷ 2)]
+"""
+Value of a locus with alleles `a1`, `a2`, where the larger allele has
+dominance `h`: `2 * ((1 - h) * min(a1, a2) + h * max(a1, a2))`, which is
+`a1 + a2` when `h = 0.5`. Shared by `developmental` and `variance_control`.
+"""
+dominant_sum(a1, a2, h) = h == 0.5 ? a1 + a2 : 2 * ((1 - h) * min(a1, a2) + h * max(a1, a2))
+
+"Locus values of a `developmental` genome (see `dominant_sum`)."
+locus_values(a::Developmental, g::AbstractMatrix) =
+    [dominant_sum(g[1, 2l - 1], g[1, 2l], a.dominance[l]) for l in 1:(size(g, 2) ÷ 2)]
 
 # Develop the locus values u in environment e (nothing: no environment argument).
 function develop_values(a::Developmental, u::Vector{Float64}, e)
@@ -871,7 +903,7 @@ function control_value(e::VarianceControl, env_alleles::AbstractMatrix)
     h = e.dominance
     for l in 1:(size(env_alleles, 2) ÷ 2), r in 1:e.k
         a1, a2 = env_alleles[r, 2l - 1], env_alleles[r, 2l]
-        m[r] += h == 0.5 ? a1 + a2 : 2 * ((1 - h) * min(a1, a2) + h * max(a1, a2))
+        m[r] += dominant_sum(a1, a2, h)
     end
     m
 end

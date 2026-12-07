@@ -56,7 +56,8 @@ p_matrices(pop::Population) = Dict(zip(pop.records.generation, pop.records.P))
 
 Locus values (loci x individuals) of the current population of a
 `developmental` model: the vector `u` that each individual's development
-starts from, the sum of the two alleles at each locus.
+starts from, the sum of the two alleles at each locus (or, with
+`dominance`, `2 * ((1 - h) * min + h * max)` of them).
 """
 function locus_values(pop::Population)
     arch = pop.model.architecture

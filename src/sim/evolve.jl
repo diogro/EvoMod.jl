@@ -213,6 +213,9 @@ function Base.show(io::IO, m::Model)
                                                                         " (persistence $pers)"),
           ", ", nameof(typeof(m.recombination)), ", ", nameof(typeof(m.life_cycle)),
           ", env_sd = ", m.env_sd)
+    a = m.architecture
+    a isa Developmental && any(!=(0.5), a.dominance) &&
+        print(io, ", locus-value dominance ", allequal(a.dominance) ? a.dominance[1] : a.dominance)
     e = m.environment
     e === nothing || print(io, ", variance control: ", e.loci, " loci, ", e.scale, " scale, ",
                            e.per_trait ? "one value per trait" : "one value for all traits",
@@ -552,7 +555,10 @@ function record!(rec::Records, gen, theta, X, Z, model::Model, genomes, w)
         genomes = genomes[:, 1:tc, :]      # the statistics below are for the architecture's loci
     end
     if arch isa Developmental
-        U = dropdims(genomes[:, 1:2:end, :] .+ genomes[:, 2:2:end, :]; dims = 1)
+        U = Matrix{Float64}(undef, arch.loci, size(genomes, 3))
+        for i in axes(U, 2)
+            U[:, i] = locus_values(arch, view(genomes, :, :, i))
+        end
         push!(rec.mean_u, vec(mean(U, dims = 2)))
         push!(rec.cov_u, cov(U'))
     end
