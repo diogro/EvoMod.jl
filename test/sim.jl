@@ -297,6 +297,36 @@ end
         @test trait_means(pop).mean_z[end] ≈ 4 atol = 0.5
     end
 
+    # joint mutation: one event changes the same copy of every locus of a group
+    arch4 = developmental(u -> sum(u), zeros(4))
+    mj = evomod_model(arch4, mutation(0.02, [1.0, 0.5, 2.0, 1.0]; joint = [[1, 2]]))
+    @test mj.mutation.units == [[1, 2], [3], [4]]
+    @test evomod_model(arch4, mutation(0.3, 1.0; joint = [[3, 4]])).mutation.units == [[1], [2], [3, 4]]
+    @test evomod_model(arch4, mutation(0.3, 1.0)).mutation.units == [[1], [2], [3], [4]]
+    Random.seed!(27)
+    both, alone, paired, sq, R = 0, 0, true, zeros(4), 200_000
+    for _ in 1:R
+        g = zeros(1, 8)
+        EvoMod.Sim.mutate!(mj.mutation, g)
+        hit = g[1, :] .!= 0
+        paired &= hit[1] == hit[3] && hit[2] == hit[4]
+        both += hit[1] + hit[2]
+        alone += count(hit[5:8])
+        sq .+= [g[1, 1]^2 + g[1, 2]^2, g[1, 3]^2 + g[1, 4]^2, g[1, 5]^2 + g[1, 6]^2, g[1, 7]^2 + g[1, 8]^2]
+    end
+    @test paired                                          # both loci of a copy mutate together
+    @test both / R ≈ 2 * 0.02 rtol = 0.05                  # rate per copy of the group
+    @test alone / R ≈ 4 * 0.02 rtol = 0.05                 # rate per allele elsewhere
+    @test sq ./ R ≈ 2 * 0.02 .* [1.0, 0.25, 4.0, 1.0] rtol = 0.1
+    @test EvoMod.Sim.expected_mutations(mj.mutation, zeros(1, 8)) ≈ 0.02 * 6
+    @test_throws ArgumentError evomod_model(arch4, mutation(0.3, 1.0; joint = [[1, 2], [2, 3]]))
+    @test_throws ArgumentError evomod_model(arch4, mutation(0.3, 1.0; joint = [[1, 5]]))
+    @test_throws ArgumentError evomod_model(additive(4, 1), mutation(0.3, 1.0; joint = [[1, 2]]))
+    # without joint the random stream is unchanged
+    pj = evolve(evomod_model(arch4, mutation(0.05, 0.1; joint = [[1], [2]])), drift(20); n = 20, seed = 28)
+    pn = evolve(evomod_model(arch4, mutation(0.05, 0.1)), drift(20); n = 20, seed = 28)
+    @test pj.genomes == pn.genomes
+
     # a landscape that changes in time: fitness(z, t)
     moving(z, t) = exp(-(z[1] - 0.01t)^2 / 2)
     m = evomod_model(developmental(u -> u[1], [0.0]), mutation(0.05, 0.1))

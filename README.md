@@ -132,6 +132,12 @@ Options of `developmental` (see its docstring):
 - `memoize`: keep developed genotypes, for slow development with repeated
   genotypes.
 
+A gene can carry several values that mutate together.
+`mutation(rate, sd; joint = [[1, 2], [3, 4]])` makes loci 1 and 2 one gene and
+loci 3 and 4 another: each copy of a gene mutates with probability `rate`, and
+one mutation changes that copy's allele at every locus of the gene. Give the
+loci of a gene a `linkage` rate of 0 so that a copy is also inherited whole.
+
 [DevModeling.jl](https://github.com/diogro/DevModeling) has an extension for
 this architecture: `developmental(grn)` for its Hill gene regulatory
 networks, and `PointDistribution(pop)` and `sample_moments(pop, n)` to apply

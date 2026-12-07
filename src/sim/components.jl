@@ -442,9 +442,12 @@ end
 Mutation of a `developmental` genome: each allele mutates with probability
 `rate`; its new value is `center + persistence * (e - center) + Normal(0, sd)`,
 kept within the bounds, where `center` is the allele's starting value.
+`units` lists the loci that mutate in the same event (one locus each unless
+`mutation(...; joint = ...)` groups them).
 """
 struct ScalarMutation <: Mutation
     rate::Float64
+    units::Vector{Vector{Int}}     # loci changed together by one mutation event
     sd::Vector{Float64}            # per locus
     center::Vector{Float64}        # per locus: starting allelic value
     lower::Vector{Float64}         # per locus, allelic
@@ -466,9 +469,24 @@ Mutation models, as in evomod2. `cov` is a covariance matrix or a number `s`
 the house of cards model. For a `developmental` architecture, `cov` is the
 standard deviation of the effect on an allele (a number, or one per locus),
 and the house of cards model draws new alleles around the starting value.
+
+`joint` (only for `developmental`) lists groups of loci that mutate together,
+for genes that carry several values: `joint = [[1, 2], [3, 4]]` makes loci 1
+and 2 one gene and loci 3 and 4 another. Each copy of a gene then mutates with
+probability `rate`, and one mutation changes the allele of that copy at every
+locus of the group, each by its own independent `Normal(0, sd)` draw. Loci in
+no group mutate on their own, as without `joint`. The two copies of a gene
+are the first alleles and the second alleles of its loci: put the loci next
+to each other with `linkage` rate 0 between them, so that a copy is also
+inherited as a unit.
+
+    # 3 genes, each with a direct value (sd 1) and a scaling value (sd 0.02)
+    arch = developmental(u -> sum(u[1:2:5] .* u[2:2:6]), repeat([0.0, 1.0], 3))
+    evomod_model(arch, mutation(1e-3, repeat([1.0, 0.02], 3); joint = [[1, 2], [3, 4], [5, 6]]);
+                 recombination = linkage([0, 0.5, 0, 0.5, 0]))
 """
-mutation(rate, cov; persistence = 1.0) = (check_rate(rate); check_persistence(persistence);
-    (rate = float(rate), cov = cov, persistence = float(persistence), type = :gaussian))
+mutation(rate, cov; persistence = 1.0, joint = nothing) = (check_rate(rate); check_persistence(persistence);
+    (rate = float(rate), cov = cov, persistence = float(persistence), type = :gaussian, joint = joint))
 hoc_mutation(rate, cov) = mutation(rate, cov; persistence = 0.0)
 
 """
@@ -532,6 +550,8 @@ function make_mutation(a::Architecture, spec)
     (spec isa NamedTuple && spec.type == :gaussian) ||
         throw(ArgumentError("additive and multilinear architectures need mutation(), hoc_mutation() " *
                             "or pleiotropic_mutation()"))
+    spec.joint === nothing ||
+        throw(ArgumentError("joint mutation is only available for the developmental architecture"))
     p = a.traits
     cov = spec.cov isa Number ? spec.cov^2 * Matrix{Float64}(I, p, p) : Matrix{Float64}(spec.cov)
     size(cov) == (p, p) && issymmetric(cov) || throw(ArgumentError("mutational cov must be a symmetric $p x $p matrix"))
@@ -546,7 +566,19 @@ function make_mutation(a::Developmental, spec)
         "for the developmental architecture, give mutation() a standard deviation (a number or one per locus)"))
     sd = per_locus(spec.cov, a.loci, "sd")
     all(>=(0), sd) || throw(ArgumentError("mutational standard deviations must be non-negative"))
-    ScalarMutation(spec.rate, sd, a.start ./ 2, a.lower ./ 2, a.upper ./ 2, spec.persistence)
+    ScalarMutation(spec.rate, mutation_units(spec.joint, a.loci), sd, a.start ./ 2, a.lower ./ 2,
+                   a.upper ./ 2, spec.persistence)
+end
+
+# the loci changed by one mutation event: the groups of `joint`, and every other locus alone,
+# ordered by their first locus (so without `joint` unit l is locus l)
+function mutation_units(joint, loci)
+    joint === nothing && return [[l] for l in 1:loci]
+    groups = [collect(Int, g) for g in joint]
+    used = reduce(vcat, groups; init = Int[])
+    (all(l -> 1 <= l <= loci, used) && allunique(used) && all(!isempty, groups)) ||
+        throw(ArgumentError("joint must be groups of distinct loci between 1 and $loci, each locus in one group at most"))
+    sort!(vcat(groups, [[l] for l in setdiff(1:loci, used)]); by = first)
 end
 
 make_mutation(a::BinaryB, spec::BinaryBMutation) = spec
@@ -577,14 +609,21 @@ function mutate_allele!(m::ScalarMutation, g, a)
     g[1, a] = clamp(m.center[l] + m.persistence * (g[1, a] - m.center[l]) + m.sd[l] * randn(),
                     m.lower[l], m.upper[l])
 end
-function mutate!(m::ScalarMutation, g::AbstractMatrix)
-    na = size(g, 2)
-    for _ in 1:randbinom(na, m.rate)
-        mutate_allele!(m, g, rand(1:na))
+# copy `c` (1..2 * units) is copy 1 (odd) or 2 (even) of unit (c + 1) ÷ 2: one event
+# mutates that copy's allele at every locus of the unit
+function mutate_copy!(m::ScalarMutation, g, c)
+    for l in m.units[(c + 1) ÷ 2]
+        mutate_allele!(m, g, 2l - isodd(c))
     end
 end
-mutate_one!(m::ScalarMutation, g::AbstractMatrix) = mutate_allele!(m, g, rand(1:size(g, 2)))
-expected_mutations(m::ScalarMutation, g::AbstractMatrix) = m.rate * size(g, 2)
+function mutate!(m::ScalarMutation, g::AbstractMatrix)
+    nc = 2 * length(m.units)
+    for _ in 1:randbinom(nc, m.rate)
+        mutate_copy!(m, g, rand(1:nc))
+    end
+end
+mutate_one!(m::ScalarMutation, g::AbstractMatrix) = mutate_copy!(m, g, rand(1:(2 * length(m.units))))
+expected_mutations(m::ScalarMutation, g::AbstractMatrix) = m.rate * 2 * length(m.units)
 
 function size_event!(m::PleiotropicVectorMutation, g, a)
     e = view(g, :, a)

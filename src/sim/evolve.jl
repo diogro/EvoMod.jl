@@ -546,8 +546,7 @@ function record!(rec::Records, gen, theta, X, Z, model::Model, genomes, w)
     push!(rec.homozygosity, [fraction_homozygous(genomes, 1:tc),
                              fraction_homozygous(genomes, (tc + 1):size(genomes, 2))])
     if env !== nothing
-        M = reduce(hcat, [control_value(env, env_part(model, view(genomes, :, :, i))) for i in 1:n];
-                   init = zeros(env.k, 0))
+        M = reduce(hcat, [control_value(env, env_part(model, view(genomes, :, :, i))) for i in 1:n])
         push!(rec.mean_m, vec(mean(M, dims = 2)))
         push!(rec.var_m, n > 1 ? vec(var(M, dims = 2)) : zeros(env.k))
         genomes = genomes[:, 1:tc, :]      # the statistics below are for the architecture's loci
