@@ -86,6 +86,60 @@ function locus_covariances(pop::Population)
     Dict(zip(pop.records.generation, pop.records.cov_u))
 end
 
+"""
+    locus_third_moments(pop)
+
+For a `developmental` model run with `evolve(...; third_moments = true)`: the
+third central moments of the locus values by recorded generation (a `Dict` of
+loci x loci x loci arrays, `E[(u_i - mean_i)(u_j - mean_j)(u_k - mean_k)]`
+with divisor `n`). Individuals whose development failed are left out.
+"""
+function locus_third_moments(pop::Population)
+    pop.third_moments ||
+        throw(ArgumentError("run evolve() with third_moments = true to record third moments"))
+    Dict(zip(pop.records.generation, pop.records.m3_u))
+end
+
+"""
+    locus_trajectory(pop; loci = ["u1", ...], traits = ["trait1", ...])
+
+For a `developmental` model: one row per recorded generation with the
+statistics of the traits and of the locus values, to save a run as a table.
+Columns: `generation`, `mean_<trait>` (mean genotypic value), `mean_fitness`,
+`failed` (developments that failed), `u_<locus>` (mean locus value),
+`cov_<locus>_<locus>` (covariances of the locus values, upper triangle) and,
+when the run recorded them, `m3_<locus>_<locus>_<locus>` (third central
+moments, for loci `i <= j <= k`). `loci` and `traits` name the columns.
+"""
+function locus_trajectory(pop::Population; loci = nothing, traits = nothing)
+    arch = pop.model.architecture
+    arch isa Developmental ||
+        throw(ArgumentError("locus_trajectory() is for developmental architectures"))
+    r, L, p = pop.records, arch.loci, arch.traits
+    ln = loci === nothing ? ["u$l" for l in 1:L] : string.(collect(loci))
+    tn = traits === nothing ? trait_names(p) : string.(collect(traits))
+    length(ln) == L || throw(ArgumentError("`loci` must have $L names"))
+    length(tn) == p || throw(ArgumentError("`traits` must have $p names"))
+    df = DataFrame(generation = r.generation)
+    for t in 1:p
+        df[!, "mean_" * tn[t]] = [x[t] for x in r.mean_x]
+    end
+    df[!, "mean_fitness"] = r.mean_fitness
+    df[!, "failed"] = r.failed
+    for l in 1:L
+        df[!, "u_" * ln[l]] = [u[l] for u in r.mean_u]
+    end
+    for i in 1:L, j in i:L
+        df[!, "cov_" * ln[i] * "_" * ln[j]] = [c[i, j] for c in r.cov_u]
+    end
+    if pop.third_moments
+        for i in 1:L, j in i:L, k in j:L
+            df[!, "m3_" * ln[i] * "_" * ln[j] * "_" * ln[k]] = [m[i, j, k] for m in r.m3_u]
+        end
+    end
+    df
+end
+
 "Number of individuals whose development failed at every recorded generation."
 development_failures(pop::Population) = DataFrame(generation = pop.records.generation,
                                                   failed = pop.records.failed)

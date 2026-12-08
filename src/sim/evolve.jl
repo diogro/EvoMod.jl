@@ -7,6 +7,7 @@ struct WrightFisher <: LifeCycle
     selfing::Bool
 end
 struct Moran <: LifeCycle end
+struct Clonal <: LifeCycle end
 struct ViabilitySelection <: LifeCycle
     mates::Int
     offspring_per_mate::Int
@@ -28,6 +29,7 @@ end
 
 """
     wright_fisher(; selfing = true)
+    clonal()
     moran()
     viability_selection(; mates = 2, offspring_per_mate = 2)
     sib_mating(pairs = 1)
@@ -39,6 +41,16 @@ Life cycles, as in evomod2.
   mutates and the two parents of each of the `n` offspring are drawn with
   probability proportional to fitness. A dam can be her own sire (probability
   about `1/n`); with `selfing = false` she never is.
+- `clonal()`: discrete generations of asexual reproduction, which evomod2
+  does not have. Each of the `n` offspring copies the whole genome of one
+  parent, drawn with probability proportional to fitness, and then mutates.
+  There is no recombination, so the model's `recombination` is not used and
+  lineages keep their combinations of alleles. Genomes still have two alleles
+  per locus. Where the value of a locus is the sum of its alleles (the
+  default of `developmental`, and `additive`), a clonal locus behaves as a
+  haploid locus that mutates at twice the rate per allele. The genotypic
+  value of an offspring with no new mutation is copied from its parent and
+  not computed again, so slow development costs only as much as the mutants.
 - `moran()`: overlapping generations (`n` birth-death events per generation).
   See `age_structured` for overlapping generations with ages and stages.
 - `viability_selection()`: separate sexes, `mates` random males per female,
@@ -62,6 +74,7 @@ from one population.
 """
 wright_fisher(; selfing::Bool = true) = WrightFisher(selfing)
 moran() = Moran()
+clonal() = Clonal()
 function viability_selection(; mates = 2, offspring_per_mate = 2)
     mates * offspring_per_mate >= 2 ||
         throw(ArgumentError("each female needs at least 2 offspring (mates x offspring_per_mate)"))
@@ -450,6 +463,7 @@ mutable struct Records
     failed::Vector{Int}            # individuals whose development failed
     mean_u::Vector{Vector{Float64}}  # developmental architectures: locus values
     cov_u::Vector{Matrix{Float64}}
+    m3_u::Vector{Array{Float64, 3}}  # third central moments, with third_moments = true
     mean_ve::Vector{Vector{Float64}}       # per trait: mean of env_sd^2 s^2
     homozygosity::Vector{Vector{Float64}}  # architecture's loci, variance-control loci
     mean_m::Vector{Vector{Float64}}        # variance-control loci: mean and variance of m
@@ -461,7 +475,8 @@ mutable struct Records
 end
 Records() = Records(Int[], Vector{Float64}[], Vector{Float64}[], Vector{Float64}[],
                     Matrix{Float64}[], Matrix{Float64}[], Matrix{Float64}[], Float64[], Int[],
-                    Vector{Float64}[], Matrix{Float64}[], Vector{Float64}[], Vector{Float64}[],
+                    Vector{Float64}[], Matrix{Float64}[], Array{Float64, 3}[],
+                    Vector{Float64}[], Vector{Float64}[],
                     Vector{Float64}[], Vector{Float64}[],
                     Float64[], Float64[], Vector{Float64}[], Vector{Float64}[])
 
@@ -490,6 +505,7 @@ mutable struct Population
     records::Records
     regimes::Vector{Any}
     life::Union{Nothing, AgeState}   # ages, under age_structured()
+    third_moments::Bool              # record the third moments of the locus values
 end
 
 is_adult(pop::Population, i::Int) = pop.life === nothing || pop.life.age[i] > pop.model.life_cycle.maturity
@@ -528,7 +544,27 @@ function genic_covariance(arch::Architecture, genomes::Array{Float64, 3})
     genic .* (n / (n - 1))
 end
 
-function record!(rec::Records, gen, theta, X, Z, model::Model, genomes, w)
+"""
+Third central moments of the rows of `U` (variables x individuals):
+`E[(u_i - mean_i)(u_j - mean_j)(u_k - mean_k)]`, with divisor `n`.
+"""
+function third_central_moments(U::AbstractMatrix)
+    L, n = size(U)
+    n == 0 && return fill(NaN, L, L, L)
+    D = U .- mean(U, dims = 2)
+    M = zeros(L, L, L)
+    for i in 1:L, j in i:L, k in j:L
+        v = 0.0
+        @inbounds for c in 1:n
+            v += D[i, c] * D[j, c] * D[k, c]
+        end
+        v /= n
+        M[i, j, k] = M[i, k, j] = M[j, i, k] = M[j, k, i] = M[k, i, j] = M[k, j, i] = v
+    end
+    M
+end
+
+function record!(rec::Records, gen, theta, X, Z, model::Model, genomes, w; third_moments::Bool = false)
     arch = model.architecture
     push!(rec.generation, gen)
     push!(rec.theta, copy(theta))
@@ -561,6 +597,7 @@ function record!(rec::Records, gen, theta, X, Z, model::Model, genomes, w)
         end
         push!(rec.mean_u, vec(mean(U, dims = 2)))
         push!(rec.cov_u, cov(U'))
+        third_moments && push!(rec.m3_u, third_central_moments(U))
     end
     push!(rec.mean_x, vec(mean(X, dims = 2)))
     push!(rec.mean_z, vec(mean(Z, dims = 2)))
@@ -621,9 +658,10 @@ end
 
 # x from the architecture's alleles; z = x + env_sd * s * Normal(0, I), with the
 # scale s from the variance-control loci (1 without them)
-function phenotype!(X, Z, i, m::Model, g)
+phenotype!(X, Z, i, m::Model, g) =
+    phenotype!(X, Z, i, m, g, genotypic_value(m.architecture, trait_part(m, g)))
+function phenotype!(X, Z, i, m::Model, g, x)
     arch, tg = m.architecture, trait_part(m, g)
-    x = genotypic_value(arch, tg)
     X[:, i] = x
     e = m.env_sd .* randn(size(X, 1))
     m.environment === nothing || (e .*= env_scale(m, g))
@@ -690,6 +728,30 @@ function generation!(lc::Union{WrightFisher, SibMating, Selfing}, pop, buffer, w
     for i in 1:n
         phenotype!(pop.x, pop.z, i, m, view(pop.genomes, :, :, i))
     end
+    buffer
+end
+
+# Asexual reproduction: each offspring copies one parent, drawn in proportion
+# to fitness, and then mutates. The genotypic value of the parent is reused
+# when no mutation changed the architecture's alleles.
+function generation!(::Clonal, pop, buffer, w, selective, logfit, shift)
+    m = pop.model
+    n = pop.n
+    cumw = cumsum(w)
+    x_parents = copy(pop.x)
+    for i in 1:n
+        par = sample_weighted(cumw)
+        parent = view(pop.genomes, :, :, par)
+        kid = view(buffer, :, :, i)
+        kid .= parent
+        mutate_genome!(m, kid)
+        if trait_part(m, kid) == trait_part(m, parent)
+            phenotype!(pop.x, pop.z, i, m, kid, x_parents[:, par])
+        else
+            phenotype!(pop.x, pop.z, i, m, kid)
+        end
+    end
+    pop.genomes, buffer = buffer, pop.genomes
     buffer
 end
 
@@ -791,20 +853,27 @@ end
 # ---- evolve ---------------------------------------------------------------------------------
 
 """
-    evolve(model, regimes; n, record_every = 1, seed = nothing, initial = nothing)
+    evolve(model, regimes; n, record_every = 1, seed = nothing, initial = nothing,
+           third_moments = false)
     evolve(pop, regimes; record_every = pop.record_every, seed = nothing)
 
 Run a new population of `n` individuals (or continue `pop`, in place) through
 a regime or a vector of regimes, as in evomod2. Statistics are recorded every
 `record_every` generations (and at the start of a new population). Random
 numbers come from Julia's default generator; `seed` calls `Random.seed!`.
+
+With `third_moments = true`, a `developmental` model also records the third
+central moments of the locus values (`locus_third_moments`), next to their
+means and covariances.
 """
 function evolve(model::Model, regimes; n::Integer, record_every::Integer = 1, seed = nothing,
-                initial = nothing)
+                initial = nothing, third_moments::Bool = false)
     seed === nothing || Random.seed!(seed)
     model.life_cycle isa ViabilitySelection && isodd(n) &&
         throw(ArgumentError("viability_selection() needs an even population size"))
     arch = model.architecture
+    third_moments && !(arch isa Developmental) &&
+        throw(ArgumentError("third_moments is for developmental architectures"))
     p = ntraits(model)
     env = model.environment
     total = nloci(arch) + (env === nothing ? 0 : env.loci)
@@ -833,7 +902,7 @@ function evolve(model::Model, regimes; n::Integer, record_every::Integer = 1, se
         end
     end
     pop = Population(model, n, genomes, x, z, 0, zeros(p), record_every, Records(), Any[],
-                     life_state(model.life_cycle, n, p))
+                     life_state(model.life_cycle, n, p), third_moments)
     run_regimes!(pop, regimes, true)
 end
 
@@ -885,7 +954,8 @@ function run_regimes!(pop::Population, regimes, record_start::Bool)
         sa, sj = stage_selections(regimes[1], copy(theta), copy(juvenile_theta), p)
         set_generation!(sa.logfit, pop.generation)
         set_generation!(sj.logfit, pop.generation)
-        record!(pop.records, pop.generation, sa.theta, pop.x, pop.z, m, pop.genomes, mean_w(pop, sa, sj))
+        record!(pop.records, pop.generation, sa.theta, pop.x, pop.z, m, pop.genomes, mean_w(pop, sa, sj);
+                third_moments = pop.third_moments)
         record_life!(pop.records, pop, sj.theta)
     end
     buffer = similar(pop.genomes)
@@ -908,7 +978,8 @@ function run_regimes!(pop::Population, regimes, record_start::Bool)
             if pop.generation % pop.record_every == 0
                 set_generation!(sa.logfit, pop.generation)
                 set_generation!(sj.logfit, pop.generation)
-                record!(pop.records, pop.generation, theta, pop.x, pop.z, m, pop.genomes, mean_w(pop, sa, sj))
+                record!(pop.records, pop.generation, theta, pop.x, pop.z, m, pop.genomes, mean_w(pop, sa, sj);
+                third_moments = pop.third_moments)
                 record_life!(pop.records, pop, juvenile_theta)
             end
         end
@@ -987,7 +1058,8 @@ function found_lines(pop::Population, lines::Integer, size::Integer, regimes;
         founders = sort(randperm(pop.n)[1:size])
         line = Population(model, size, pop.genomes[:, :, founders], pop.x[:, founders],
                           pop.z[:, founders], pop.generation, copy(pop.theta), record_every,
-                          Records(), Any[], life_state(life_cycle, size, ntraits(model)))
+                          Records(), Any[], life_state(life_cycle, size, ntraits(model)),
+                          pop.third_moments)
         run_regimes!(line, regimes, true)
     end
     out = Vector{Population}(undef, lines)

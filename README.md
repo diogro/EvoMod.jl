@@ -30,12 +30,12 @@ removed because `Sim` covers them (see "Older modules" below): `BinaryB`,
 | Development as a function (Julia only) | `developmental(develop, start)`: the genotypic value is any function of the locus values (`dominance` keyword for dominance at the locus level) |
 | Mutation | `mutation` (`joint` and `persistence` keywords), `hoc_mutation`, `binary_b_mutation`, `contribution_mutation` (`persistence` keyword); `pleiotropic_mutation` (size and direction of effect vectors mutate at separate rates) |
 | Recombination | `free_recombination`, `genetic_map`, `linkage` |
-| Life cycles | `wright_fisher` (`selfing = false` forbids selfing), `moran`, `viability_selection`, `sib_mating`, `selfing` |
+| Life cycles | `wright_fisher` (`selfing = false` forbids selfing), `moran`, `viability_selection`, `sib_mating`, `selfing`; `clonal` (asexual reproduction, Julia only) |
 | Ages and stages (Julia only) | `age_structured` life cycle (juveniles and adults, mortality by fitness), `by_stage` regime, `age_structure` |
 | Inbred lines | `found_lines`, `line_variances`, `line_summary` |
 | Environment | `variance_control`: loci that set each individual's environmental variance (exponential, linear or quadratic scale, dominance, per trait or shared) |
 | Regimes | `drift`, `stabilizing`, `directional`, `fluctuating`; `landscape(generations, fitness)` for any fitness function (Julia only) |
-| Results | `trait_means`, `variances`, `g_matrices` (`component = :genic` / `:ld`), `p_matrices`, `mean_fitness`, `genomes`; for `developmental`: `locus_values`, `locus_means`, `locus_covariances`, `development_failures`; `environmental_variances`, `homozygosity`, `canalizer_values` |
+| Results | `trait_means`, `variances`, `g_matrices` (`component = :genic` / `:ld`), `p_matrices`, `mean_fitness`, `genomes`; for `developmental`: `locus_values`, `locus_means`, `locus_covariances`, `locus_third_moments`, `locus_trajectory`, `development_failures`; `environmental_variances`, `homozygosity`, `canalizer_values` |
 | Analysis | `g_decomposition` (`method = :shuffle`), `shuffle_genomes`, `additive_covariance`, `mutational_covariance` (skips lethal mutants and reports `lethal_fraction`), `genotypic_values`, `local_effects`, `avg_corr`, `autonomy`, `mean_autonomy`, `eigen_variance` |
 
 ```julia
@@ -140,6 +140,23 @@ Options of `developmental` (see its docstring):
   dominance). `h` adds dominance with no mechanism behind it, so that
   dominance and curvature can be set independently. Homozygotes do not depend
   on `h`.
+
+`clonal()` is a life cycle for asexual populations: each offspring copies the
+whole genome of one parent, drawn in proportion to fitness, and then mutates.
+An offspring with no new mutation keeps its parent's genotypic value, so only
+mutants are developed. With `evolve(...; third_moments = true)` a
+`developmental` model also records the third central moments of the locus
+values, and `locus_trajectory(pop)` gives one row per record with the trait
+means, mean fitness, failed developments and the means, covariances and third
+moments of the locus values, ready to be saved.
+
+```julia
+julia> model = evomod_model(arch, mutation(0.005, 0.1); life_cycle = clonal())
+julia> pop = evolve(model, landscape(3000, z -> exp(-(z[1] - 4)^2 / 2)); n = 500, record_every = 100, seed = 2,
+                    third_moments = true)
+julia> locus_third_moments(pop)[3000]                         # loci x loci x loci
+julia> locus_trajectory(pop; loci = ["a", "b"], traits = ["z"])
+```
 
 A gene can carry several values that mutate together.
 `mutation(rate, sd; joint = [[1, 2], [3, 4]])` makes loci 1 and 2 one gene and

@@ -944,4 +944,86 @@ end
     @test all(l -> length(l.life.age) == 6, found_lines(base, 3, 6, drift(3); life_cycle = lc, seed = 1).lines)
 end
 
+
+@testset "clonal life cycle" begin
+    # offspring are whole copies of their parents: no new genomes without mutation
+    m = evomod_model(additive(6, 2), mutation(0.0, 0.1); init_sd = 1, life_cycle = clonal())
+    pop = evolve(m, drift(1); n = 300, seed = 11)
+    before = Set(eachslice(copy(genomes(pop)), dims = 3))
+    evolve(pop, drift(5))
+    after = Set(eachslice(genomes(pop), dims = 3))
+    @test issubset(after, before) && length(after) < length(before)
+    @test genotypic_values(pop) ≈ pop.x
+    evolve(pop, drift(3000))
+    @test length(Set(eachslice(genomes(pop), dims = 3))) == 1      # one lineage fixes
+    # parents are drawn in proportion to fitness
+    g = zeros(1, 2, 20000); g[1, :, 1:10000] .= 0.5
+    m = evomod_model(additive(1, 1), mutation(0.0, 0.1); life_cycle = clonal())
+    pop = evolve(m, stabilizing(1; omega = 1, theta = [0.0]); n = 20000, initial = g, seed = 12)
+    @test mean(pop.x .== 1) ≈ exp(-0.5) / (1 + exp(-0.5)) atol = 0.015
+    # a clonal locus is a haploid locus with twice the mutation rate per allele
+    arch = developmental(u -> u, [0.0])
+    m = evomod_model(arch, mutation(0.05, 1.0); life_cycle = clonal())
+    pop = evolve(m, drift(1); n = 50000, seed = 13)
+    @test var(pop.x) ≈ 2 * 0.05 atol = 0.01
+    @test mean(pop.x .!= 0) ≈ 2 * 0.05 atol = 0.01
+    # development runs only for mutants
+    calls = Ref(0)
+    arch = developmental(u -> (calls[] += 1; [u[1] * u[2], u[1] + u[2]]), [1.0, 2.0]; traits = 2)
+    m = evomod_model(arch, mutation(0.0, 0.1); life_cycle = clonal())
+    pop = evolve(m, stabilizing(20; omega = 1, theta = [2.0, 3.0]); n = 100, seed = 14)
+    @test calls[] == 100
+    m = evomod_model(arch, mutation(0.01, 0.1); life_cycle = clonal())
+    calls[] = 0
+    pop = evolve(m, stabilizing(50; omega = 1, theta = [2.0, 3.0]); n = 200, seed = 15)
+    @test 200 < calls[] < 200 + 3 * 50 * 200 * 4 * 0.01          # expected: 4 x 0.01 per individual
+    u = locus_values(pop)
+    @test pop.x ≈ vcat(u[1:1, :] .* u[2:2, :], u[1:1, :] .+ u[2:2, :])
+    # with environmental noise, phenotypes are drawn again for every offspring
+    m = evomod_model(additive(2, 1), mutation(0.0, 0.1); init_sd = 1, env_sd = 1, life_cycle = clonal())
+    pop = evolve(m, drift(2); n = 500, seed = 16)
+    @test var(pop.z .- pop.x) ≈ 1 atol = 0.2
+    # variance-control and inbred-line machinery accept it
+    m = evomod_model(additive(4, 1), mutation(0.01, 0.1); init_sd = 0.5, env_sd = 1, life_cycle = clonal(),
+                     environment = variance_control(2; rate = 0.05, sd = 0.1, init_sd = 0.2))
+    pop = evolve(m, stabilizing(10; omega = 2); n = 100, seed = 17)
+    @test size(genomes(pop)) == (1, 12, 100) && all(isfinite, pop.z)
+    @test occursin("Clonal", sprint(show, m))
+end
+
+@testset "third moments of the locus values" begin
+    arch = developmental(u -> [u[1] * u[2], u[2] + u[3]^2], [1.0, 2.0, 0.5])
+    m = evomod_model(arch, mutation(0.05, 0.1); init_sd = 0.1)
+    pop = evolve(m, stabilizing(30; omega = 1, theta = [2.0, 2.2]); n = 400, record_every = 10,
+                 seed = 21, third_moments = true)
+    m3 = locus_third_moments(pop)
+    @test sort(collect(keys(m3))) == [0, 10, 20, 30]
+    U = locus_values(pop)
+    D = U .- mean(U, dims = 2)
+    manual = [mean(D[i, :] .* D[j, :] .* D[k, :]) for i in 1:3, j in 1:3, k in 1:3]
+    @test m3[30] ≈ manual
+    @test m3[30][1, 2, 3] == m3[30][3, 1, 2] == m3[30][2, 3, 1]
+    tr = locus_trajectory(pop; loci = ["a", "b", "c"], traits = ["x", "y"])
+    @test names(tr) == ["generation", "mean_x", "mean_y", "mean_fitness", "failed",
+                        "u_a", "u_b", "u_c", "cov_a_a", "cov_a_b", "cov_a_c", "cov_b_b", "cov_b_c", "cov_c_c",
+                        "m3_a_a_a", "m3_a_a_b", "m3_a_a_c", "m3_a_b_b", "m3_a_b_c", "m3_a_c_c",
+                        "m3_b_b_b", "m3_b_b_c", "m3_b_c_c", "m3_c_c_c"]
+    @test tr.generation == [0, 10, 20, 30]
+    @test tr.u_b ≈ locus_means(pop)[2, :]
+    @test tr.cov_a_c[end] ≈ locus_covariances(pop)[30][1, 3]
+    @test tr.m3_a_b_c[end] ≈ manual[1, 2, 3]
+    @test tr.mean_y[end] ≈ mean(pop.x[2, :])
+    # continuing a population keeps recording them
+    evolve(pop, drift(10))
+    @test haskey(locus_third_moments(pop), 40)
+    # without the option: no third moments, and a narrower table
+    pop = evolve(m, drift(10); n = 50, record_every = 5, seed = 22)
+    @test_throws ArgumentError locus_third_moments(pop)
+    @test names(locus_trajectory(pop))[end] == "cov_u3_u3"
+    @test_throws ArgumentError locus_trajectory(pop; loci = ["a"])
+    madd = evomod_model(additive(3, 1), mutation(0.01, 0.1))
+    @test_throws ArgumentError evolve(madd, drift(2); n = 10, third_moments = true)
+    @test_throws ArgumentError locus_trajectory(evolve(madd, drift(2); n = 10))
+end
+
 end

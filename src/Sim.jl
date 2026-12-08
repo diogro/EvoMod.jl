@@ -12,7 +12,7 @@ Components: architectures `additive`, `multilinear` (with `random_epsilon` or
 `pairwise_epsilon`), `binary_b`, `contribution_matrix`; mutation `mutation`,
 `hoc_mutation`, `pleiotropic_mutation`, `binary_b_mutation`, `contribution_mutation`; recombination
 `free_recombination`, `genetic_map`, `linkage`; life cycles `wright_fisher`,
-`moran`, `viability_selection`, `sib_mating`, `selfing`; regimes `drift`, `stabilizing`,
+`clonal`, `moran`, `viability_selection`, `sib_mating`, `selfing`; regimes `drift`, `stabilizing`,
 `directional`, `fluctuating`. Results: `trait_means`, `variances`,
 `g_matrices`, `p_matrices`, `mean_fitness`, `genomes`. Analysis:
 `g_decomposition`, `shuffle_genomes`, `additive_covariance`,
@@ -29,8 +29,9 @@ Inbreeding, as in evomod2: the `sib_mating` and `selfing` life cycles,
 
 Not in evomod2: the `developmental` architecture, where the genotypic value is
 any function of the locus values (a phenotype landscape, a gene regulatory
-network, ...), with `locus_values`, `locus_means`, `locus_covariances` and
-`development_failures`; the `landscape` regime, for any fitness function; and
+network, ...), with `locus_values`, `locus_means`, `locus_covariances`,
+`locus_third_moments`, `locus_trajectory` and `development_failures`; the
+`clonal` life cycle (asexual reproduction); the `landscape` regime, for any fitness function; and
 the `age_structured` life cycle (overlapping generations with ages, juveniles
 and adults), with the `by_stage` regime for different selection on each stage
 and `age_structure`.
@@ -48,10 +49,11 @@ using Statistics
 
 export additive, multilinear, binary_b, contribution_matrix, random_epsilon, pairwise_epsilon,
        developmental, landscape, locus_values, locus_means, locus_covariances, development_failures,
+       locus_third_moments, locus_trajectory,
        mutation, hoc_mutation, pleiotropic_mutation, binary_b_mutation, contribution_mutation,
        free_recombination, genetic_map, linkage,
        variance_control, environmental_variances, homozygosity, canalizer_values,
-       wright_fisher, moran, viability_selection, sib_mating, selfing,
+       wright_fisher, clonal, moran, viability_selection, sib_mating, selfing,
        age_structured, by_stage, age_structure, logistic_survival,
        found_lines, line_variances, line_summary,
        evomod_model, drift, stabilizing, directional, fluctuating, evolve,
