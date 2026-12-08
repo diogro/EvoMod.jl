@@ -276,7 +276,13 @@ function locus_effects(g::AbstractMatrix)
     [g[r, 2l - 1] + g[r, 2l] for r in 1:size(g, 1), l in 1:L]
 end
 
-genotypic_value(::Additive, g::AbstractMatrix) = vec(sum(g, dims = 2))
+function genotypic_value(::Additive, g::AbstractMatrix)
+    x = zeros(eltype(g), size(g, 1))
+    @inbounds for a in axes(g, 2), k in axes(g, 1)
+        x[k] += g[k, a]
+    end
+    x
+end
 
 function genotypic_value(a::Multilinear, g::AbstractMatrix)
     Y = locus_effects(g)
@@ -300,7 +306,16 @@ function genotypic_value(a::MultilinearPairwise, g::AbstractMatrix)
     x
 end
 
-genotypic_value(a::BinaryB, g::AbstractMatrix) = g[2:end, :] * g[1, :]
+function genotypic_value(a::BinaryB, g::AbstractMatrix)
+    x = zeros(eltype(g), size(g, 1) - 1)
+    @inbounds for c in axes(g, 2)
+        y = g[1, c]
+        for k in eachindex(x)
+            x[k] += g[k + 1, c] * y
+        end
+    end
+    x
+end
 
 function genotypic_value(a::Developmental, g::AbstractMatrix)
     u = locus_values(a, g)
@@ -662,7 +677,27 @@ function make_mutation(a::ContributionMatrix, spec)
     ContributionMutation(spec.rate_weight, spec.rate_contribution, spec.sd, a.genes, spec.persistence)
 end
 
-randbinom(n, p) = p == 0 ? 0 : rand(Binomial(n, p))
+# Number of mutations among `n` sites with probability `p` each. For the few
+# sites of one genome this is called once per individual and generation, so
+# small `n` uses inversion of the distribution function: one uniform draw and,
+# nearly always, no loop.
+function randbinom(n, p)
+    (p == 0 || n == 0) && return 0
+    p >= 1 && return Int(n)
+    n > 256 && return rand(Binomial(n, p))
+    u = rand()
+    u <= 1 - n * p && return 0          # (1 - p)^n >= 1 - n p: no power needed
+    q = 1 - p
+    pk = q^n
+    pk > 0 || return rand(Binomial(n, p))     # (1 - p)^n underflowed: general sampler
+    c, k, r = pk, 0, p / q
+    while u > c && k < n
+        k += 1
+        pk *= r * (n - k + 1) / k
+        c += pk
+    end
+    k
+end
 
 function mutate!(m::GaussianMutation, g::AbstractMatrix)
     na = size(g, 2)
@@ -849,9 +884,13 @@ function make_recombination(r::NamedTuple, loci)
 end
 
 function offspring!(::FreeRecombination, sire, dame, kid)
-    for l in 1:(size(kid, 2) ÷ 2)
-        kid[:, 2l - 1] .= view(sire, :, 2l - 2 + rand(1:2))
-        kid[:, 2l] .= view(dame, :, 2l - 2 + rand(1:2))
+    @inbounds for l in 1:(size(kid, 2) ÷ 2)
+        a = 2l - 2 + rand(1:2)
+        b = 2l - 2 + rand(1:2)
+        for k in axes(kid, 1)
+            kid[k, 2l - 1] = sire[k, a]
+            kid[k, 2l] = dame[k, b]
+        end
     end
     kid
 end
@@ -862,7 +901,9 @@ function gamete!(r::LinkageMap, parent, kid, slot)
         if l > 1 && rand() < r.rates[l - 1]
             h = 1 - h
         end
-        kid[:, 2l - 1 + slot] .= view(parent, :, 2l - 1 + h)
+        @inbounds for k in axes(kid, 1)
+            kid[k, 2l - 1 + slot] = parent[k, 2l - 1 + h]
+        end
     end
 end
 

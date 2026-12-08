@@ -608,13 +608,42 @@ function record!(rec::Records, gen, theta, X, Z, model::Model, genomes, w; third
     push!(rec.mean_fitness, w)
 end
 
-log_fitness(z::AbstractVector, theta, omega_inv) = (d = z .- theta; -0.5 * dot(d, omega_inv * d))
+function log_fitness(z::AbstractVector, theta, omega_inv)
+    s = 0.0
+    @inbounds for j in eachindex(theta)
+        dj = z[j] - theta[j]
+        for i in eachindex(theta)
+            s += (z[i] - theta[i]) * omega_inv[i, j] * dj
+        end
+    end
+    -0.5 * s
+end
 
 # ---- Weighted sampling --------------------------------------------------------------------
 
 function sample_weighted(cumw::Vector{Float64})
     u = rand() * cumw[end]
     min(searchsortedlast(cumw, u) + 1, length(cumw))
+end
+
+# `length(out)` draws with probability proportional to the weights at once, in
+# increasing order of index: sorted uniforms (from exponential spacings) merged
+# with the cumulative weights in one pass. For draws whose order does not
+# matter, such as the single parents of clonal offspring.
+function sample_weighted_sorted!(out::Vector{Int}, cumw::Vector{Float64})
+    n, m = length(out), length(cumw)
+    e = randexp(n + 1)
+    scale = cumw[end] / sum(e)
+    s, j = 0.0, 1
+    @inbounds for i in 1:n
+        s += e[i]
+        u = s * scale
+        while j < m && cumw[j] <= u
+            j += 1
+        end
+        out[i] = j
+    end
+    out
 end
 
 # Fenwick tree of weights: O(log n) updates and weighted draws (Moran)
@@ -656,16 +685,33 @@ end
 
 # ---- One generation of each life cycle ------------------------------------------------------
 
+# `pop.model` and the fitness function of a regime have no concrete type in
+# their containers, so every `generation!` takes the model and the fitness
+# function as arguments: one dynamic call per generation, and compiled code
+# for the model's own architecture, mutation and life cycle inside.
+
 # x from the architecture's alleles; z = x + env_sd * s * Normal(0, I), with the
 # scale s from the variance-control loci (1 without them)
 phenotype!(X, Z, i, m::Model, g) =
     phenotype!(X, Z, i, m, g, genotypic_value(m.architecture, trait_part(m, g)))
 function phenotype!(X, Z, i, m::Model, g, x)
     arch, tg = m.architecture, trait_part(m, g)
-    X[:, i] = x
-    e = m.env_sd .* randn(size(X, 1))
-    m.environment === nothing || (e .*= env_scale(m, g))
-    Z[:, i] = phenotype(arch, tg, x) .+ e
+    p = size(X, 1)
+    @inbounds for k in 1:p
+        X[k, i] = x[k]
+        Z[k, i] = m.env_sd * randn()
+    end
+    if m.environment !== nothing
+        s = env_scale(m, g)
+        @inbounds for k in 1:p
+            Z[k, i] *= s[k]
+        end
+    end
+    ph = phenotype(arch, tg, x)
+    @inbounds for k in 1:p
+        Z[k, i] += ph[k]
+    end
+    nothing
 end
 
 # An index drawn with probability proportional to `w`, other than `exclude`
@@ -713,8 +759,7 @@ end
 
 # Discrete generations: every individual mutates, then the parents of the n
 # offspring are drawn in proportion to fitness.
-function generation!(lc::Union{WrightFisher, SibMating, Selfing}, pop, buffer, w, selective, logfit, shift)
-    m = pop.model
+function generation!(lc::Union{WrightFisher, SibMating, Selfing}, m::Model, pop, buffer, w, selective, logfit, shift)
     n = pop.n
     for i in 1:n
         mutate_genome!(m, view(pop.genomes, :, :, i))
@@ -734,19 +779,25 @@ end
 # Asexual reproduction: each offspring copies one parent, drawn in proportion
 # to fitness, and then mutates. The genotypic value of the parent is reused
 # when no mutation changed the architecture's alleles.
-function generation!(::Clonal, pop, buffer, w, selective, logfit, shift)
-    m = pop.model
+function generation!(::Clonal, m::Model, pop, buffer, w, selective, logfit, shift)
     n = pop.n
-    cumw = cumsum(w)
+    parents = sample_weighted_sorted!(Vector{Int}(undef, n), cumsum(w))
     x_parents = copy(pop.x)
+    genomes = pop.genomes
+    rows, cols, tc = size(genomes, 1), size(genomes, 2), trait_cols(m)
     for i in 1:n
-        par = sample_weighted(cumw)
-        parent = view(pop.genomes, :, :, par)
+        par = parents[i]
+        @inbounds for c in 1:cols, r in 1:rows
+            buffer[r, c, i] = genomes[r, c, par]
+        end
         kid = view(buffer, :, :, i)
-        kid .= parent
         mutate_genome!(m, kid)
-        if trait_part(m, kid) == trait_part(m, parent)
-            phenotype!(pop.x, pop.z, i, m, kid, x_parents[:, par])
+        same = true
+        @inbounds for c in 1:tc, r in 1:rows
+            same &= buffer[r, c, i] == genomes[r, c, par]
+        end
+        if same
+            phenotype!(pop.x, pop.z, i, m, kid, view(x_parents, :, par))
         else
             phenotype!(pop.x, pop.z, i, m, kid)
         end
@@ -755,8 +806,7 @@ function generation!(::Clonal, pop, buffer, w, selective, logfit, shift)
     buffer
 end
 
-function generation!(::Moran, pop, buffer, w, selective, logfit, shift)
-    m = pop.model
+function generation!(::Moran, m::Model, pop, buffer, w, selective, logfit, shift)
     n = pop.n
     f = Fenwick(copy(w))
     kid = zeros(size(pop.genomes, 1), size(pop.genomes, 2))
@@ -777,8 +827,8 @@ end
 
 # One time step with overlapping generations: `w` is the fitness relative to
 # the fittest individual of the same stage.
-function generation!(lc::AgeStructured, pop, buffer, w, selective, logfit, shift)
-    m, n, st = pop.model, pop.n, pop.life
+function generation!(lc::AgeStructured, m::Model, pop, buffer, w, selective, logfit, shift)
+    n, st = pop.n, pop.life
     adult = [is_adult(pop, i) for i in 1:n]
     dies = falses(n)
     for i in 1:n
@@ -812,8 +862,7 @@ function generation!(lc::AgeStructured, pop, buffer, w, selective, logfit, shift
     buffer
 end
 
-function generation!(lc::ViabilitySelection, pop, buffer, w, selective, logfit, shift)
-    m = pop.model
+function generation!(lc::ViabilitySelection, m::Model, pop, buffer, w, selective, logfit, shift)
     n = pop.n
     females = n ÷ 2
     nz = females * lc.mates * lc.offspring_per_mate
@@ -919,8 +968,18 @@ function stage_selections(r::Regime, theta, juvenile_theta, p)
     Selection(r.adults, theta, p), Selection(r.juveniles, juvenile_theta, p)
 end
 
-log_weights(pop::Population, sa::Selection, sj::Selection) =
-    [log_weight(sa === sj || is_adult(pop, i) ? sa : sj, view(pop.z, :, i)) for i in 1:pop.n]
+log_weights(pop::Population, sa::Selection, sj::Selection) = sa === sj ?
+    log_weights(sa.logfit, sa.selective, pop.z) :
+    [log_weight(is_adult(pop, i) ? sa : sj, view(pop.z, :, i)) for i in 1:pop.n]
+# compiled for the fitness function of the regime
+function log_weights(logfit::F, selective::Bool, Z::Matrix{Float64}) where {F}
+    out = Vector{Float64}(undef, size(Z, 2))
+    for i in eachindex(out)
+        z = view(Z, :, i)
+        out[i] = selective ? logfit(z) : isnan(z[1]) ? -Inf : 0.0
+    end
+    out
+end
 
 mean_w(pop::Population, sa::Selection, sj::Selection) =
     (sa.selective || sj.selective) ? mean(exp, log_weights(pop, sa, sj)) : NaN
@@ -973,7 +1032,7 @@ function run_regimes!(pop::Population, regimes, record_start::Bool)
                       "all developments failed or all fitness values are zero")
             end
             w, shift = relative_weights(m.life_cycle, pop, logw)
-            buffer = generation!(m.life_cycle, pop, buffer, w, sa.selective, sa.logfit, shift)
+            buffer = generation!(m.life_cycle, m, pop, buffer, w, sa.selective, sa.logfit, shift)
             pop.generation += 1
             if pop.generation % pop.record_every == 0
                 set_generation!(sa.logfit, pop.generation)

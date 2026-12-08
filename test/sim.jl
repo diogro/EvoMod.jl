@@ -88,6 +88,28 @@ end
     @test_throws ArgumentError mutation(0.1, 0.1; persistence = 2)
 end
 
+@testset "genotypic values keep the element type" begin
+    # so that automatic differentiation can pass through them (DevModeling)
+    g = big.(randn(3, 8))
+    @test genotypic_value(additive(4, 3), g) isa Vector{BigFloat}
+    @test genotypic_value(additive(4, 3), g) ≈ vec(sum(g, dims = 2))
+    @test genotypic_value(binary_b(4, 2), g) isa Vector{BigFloat}
+    @test genotypic_value(binary_b(4, 2), g) ≈ g[2:end, :] * g[1, :]
+end
+
+@testset "number of mutations" begin
+    Random.seed!(31)
+    for (n, p) in ((6, 0.005), (12, 0.3), (200, 0.01), (256, 0.9), (1000, 0.02))
+        k = [S.randbinom(n, p) for _ in 1:200_000]
+        @test all(0 .<= k .<= n)
+        @test mean(k) ≈ n * p rtol = 0.02
+        @test var(k) ≈ n * p * (1 - p) rtol = 0.03
+        @test mean(k .== 0) ≈ (1 - p)^n atol = 0.004
+    end
+    @test S.randbinom(10, 0.0) == 0 && S.randbinom(0, 0.5) == 0 && S.randbinom(10, 1.0) == 10
+    @test S.randbinom(200, 0.999999) in 199:200          # (1 - p)^n underflows to 0
+end
+
 @testset "recombination" begin
     m = evomod_model(additive(6, 1), mutation(0.0, 0.1); recombination = genetic_map(2, 0.5))
     d = 0.5 / 2
@@ -124,6 +146,14 @@ end
     @test counts ./ 70000 ≈ w ./ sum(w) atol = 0.01
     add!(f, 3, -3.0)
     @test all(draw(f) != 3 for _ in 1:5000)
+    # all draws at once, sorted: the same distribution, and exactly n draws
+    out = zeros(Int, 70000)
+    S.sample_weighted_sorted!(out, cumsum(Float64.(w)))
+    @test issorted(out) && all(1 .<= out .<= 7)
+    @test [mean(out .== i) for i in 1:7] ≈ w ./ sum(w) atol = 0.01
+    pairs = [(S.sample_weighted_sorted!(zeros(Int, 2), cumsum([1.0, 1.0, 2.0])); ) for _ in 1:40000]
+    @test mean(p -> p == [3, 3], pairs) ≈ 0.25 atol = 0.01      # draws are independent
+    @test mean(p -> p == [1, 3], pairs) ≈ 0.25 atol = 0.01      # (1,3) or (3,1), sorted
     # neutral drift: genic variance decays by (1 - 1/(2 Ne)) per generation
     n, t = 100, 40
     decay(lc) = mean(begin

@@ -1,6 +1,6 @@
 name = "EvoMod"
 uuid = "ed933ab3-8ba2-4c4e-a481-c96dd57cb75f"
-version = "0.8.0"
+version = "0.8.1"
 authors = ["Diogo Melo"]
 
 [deps]
