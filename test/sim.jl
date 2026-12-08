@@ -350,6 +350,62 @@ end
     pn = evolve(evomod_model(arch4, mutation(0.05, 0.1)), drift(20); n = 20, seed = 28)
     @test pj.genomes == pn.genomes
 
+    # per-locus and per-unit mutation rates on developmental architectures
+    pu = evolve(evomod_model(arch4, mutation(fill(0.05, 4), 0.1)), drift(20); n = 20, seed = 28)
+    @test pu.genomes == pn.genomes
+
+    rates4 = [0.05, 0.0, 0.01, 0.02]
+    sds4 = [1.0, 1.0, 0.5, 2.0]
+    mr = evomod_model(arch4, mutation(rates4, sds4))
+    @test EvoMod.Sim.expected_mutations(mr.mutation, zeros(1, 8)) ≈ 2 * sum(rates4)
+    Random.seed!(29)
+    hits = zeros(Int, 4)
+    for _ in 1:100_000
+        g = zeros(1, 8)
+        EvoMod.Sim.mutate!(mr.mutation, g)
+        for l in 1:4
+            hits[l] += (g[1, 2l - 1] != 0) + (g[1, 2l] != 0)
+        end
+    end
+    @test hits[2] == 0
+    @test hits[[1, 3, 4]] ./ 100_000 ≈ 2 .* rates4[[1, 3, 4]] rtol = 0.05
+
+    arch_lin2 = developmental(u -> [u[1] + 2u[3], u[2] - u[4]], zeros(4))
+    pop_lin2 = evolve(evomod_model(arch_lin2, mutation(rates4, sds4)), drift(0); n = 50, seed = 30)
+    mc_rates = mutational_covariance(pop_lin2; n = 40_000)
+    S_lin2 = [1.0 0.0 2.0 0.0; 0.0 1.0 0.0 -1.0]
+    M_theo = S_lin2 * diagm(2 .* rates4 .* sds4 .^ 2) * S_lin2'
+    @test mc_rates.expected_mutations ≈ 2 * sum(rates4)
+    @test mc_rates.M ≈ M_theo rtol = 0.08
+
+    # per-unit vs matching per-locus rates with joint groups
+    m_unit = evomod_model(arch4, mutation([0.04, 0.01, 0.0], 0.1; joint = [[1, 2]]))
+    m_loci = evomod_model(arch4, mutation([0.04, 0.04, 0.01, 0.0], 0.1; joint = [[1, 2]]))
+    @test m_unit.mutation.rate == [0.04, 0.01, 0.0]
+    @test m_loci.mutation.rate == [0.04, 0.01, 0.0]
+    @test EvoMod.Sim.expected_mutations(m_unit.mutation, zeros(1, 8)) ≈ 2 * 0.05
+    Random.seed!(31)
+    hits_u = zeros(Int, 4)
+    paired_u = true
+    for _ in 1:100_000
+        g = zeros(1, 8)
+        EvoMod.Sim.mutate!(m_unit.mutation, g)
+        h = g[1, :] .!= 0
+        paired_u &= h[1] == h[3] && h[2] == h[4]
+        for l in 1:4
+            hits_u[l] += h[2l - 1] + h[2l]
+        end
+    end
+    @test paired_u && hits_u[4] == 0
+    @test hits_u[1:3] ./ 100_000 ≈ 2 .* [0.04, 0.04, 0.01] rtol = 0.05
+
+    @test evomod_model(arch4, hoc_mutation(rates4, 0.1)).mutation.persistence == 0.0
+    @test_throws ArgumentError evomod_model(arch4, mutation([0.04, 0.02, 0.01, 0.0], 0.1; joint = [[1, 2]]))
+    @test_throws ArgumentError evomod_model(arch4, mutation([0.04, 0.01], 0.1))
+    @test_throws ArgumentError mutation([-0.1, 0.1], 0.1)
+    @test_throws ArgumentError mutation([0.1, 1.2], 0.1)
+    @test_throws ArgumentError evomod_model(additive(4, 1), mutation([0.01, 0.02, 0.01, 0.02], 0.1))
+
     # a landscape that changes in time: fitness(z, t)
     moving(z, t) = exp(-(z[1] - 0.01t)^2 / 2)
     m = evomod_model(developmental(u -> u[1], [0.0]), mutation(0.05, 0.1))
